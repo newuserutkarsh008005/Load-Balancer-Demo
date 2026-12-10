@@ -82,14 +82,37 @@ class BackendRegistry {
     }
   }
 
+  setServerHealth(id, healthy) {
+    const server = this.getServerById(id);
+    if (server) {
+      server.healthy = healthy;
+      server.state = healthy ? "HEALTHY" : "UNHEALTHY";
+      if (healthy) {
+        server.consecutiveFailures = 0;
+      } else {
+        server.consecutiveSuccesses = 0;
+      }
+    }
+  }
+
   incrementConnections(id) {
     const server = this.getServerById(id);
-    if (server) server.activeConnections++;
+    if (server) {
+      server.activeConnections++;
+    }
   }
 
   decrementConnections(id) {
     const server = this.getServerById(id);
-    if (server && server.activeConnections > 0) server.activeConnections--;
+    if (server) {
+      server.activeConnections = Math.max(0, server.activeConnections - 1);
+    }
+  }
+
+  resetConnections() {
+    for (const server of this.servers) {
+      server.activeConnections = 0;
+    }
   }
 }
 

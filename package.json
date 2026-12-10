@@ -3,11 +3,6 @@
   "version": "1.0.0",
   "description": "",
   "main": "index.js",
-  "scripts": {
-  "test": "node src/test.js",
-  "dev": "nodemon src/server/server1.js",
-  "start": "node src/server/server1.js"
-},
   "keywords": [],
   "author": "",
   "license": "ISC",
@@ -21,7 +16,7 @@
   },
   "devDependencies": {},
   "scripts": {
-    "test": "node tests/integration/phase2.test.js && node tests/integration/phase2_hardening.test.js",
+    "test": "node tests/integration/phase2.test.js && node tests/integration/phase2_hardening.test.js && node tests/integration/phase3_algorithms.test.js",
     "dev": "nodemon src/server/index.js",
     "start": "node src/server/index.js"
   }
