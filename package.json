@@ -21,7 +21,7 @@
   },
   "devDependencies": {},
   "scripts": {
-    "test": "node tests/integration/phase2.test.js",
+    "test": "node tests/integration/phase2.test.js && node tests/integration/phase2_hardening.test.js",
     "dev": "nodemon src/server/index.js",
     "start": "node src/server/index.js"
   }

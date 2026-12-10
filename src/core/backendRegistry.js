@@ -7,17 +7,26 @@ class BackendRegistry {
   }
 
   initialize() {
-    this.servers = config.backends.map((b) => ({
+    // Dynamically pull from process.env if available (allows runtime test override)
+    const backendsConfig = config.backends.map((b) => {
+      const envOverride = process.env[`BACKEND_${b.id}_URL`];
+      return {
+        id: b.id,
+        url: envOverride || b.url,
+      };
+    });
+
+    this.servers = backendsConfig.map((b) => ({
       id: b.id,
-      url: b.url.replace(/\/$/, ""), // remove trailing slash
+      url: b.url.replace(/\/$/, ""),
       healthCheckUrl: `${b.url.replace(/\/$/, "")}${config.healthCheck.path}`,
-      healthy: true, // Initially assume healthy until probed
+      healthy: true,
       consecutiveFailures: 0,
       consecutiveSuccesses: 0,
       activeConnections: 0,
       lastCheckTime: null,
       responseTime: null,
-      state: "HEALTHY", // HEALTHY, UNHEALTHY, RECOVERING, DRAINING
+      state: "HEALTHY",
     }));
 
     this.validateUrls();
