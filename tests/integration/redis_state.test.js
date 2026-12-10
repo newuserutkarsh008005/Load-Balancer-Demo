@@ -75,8 +75,11 @@ const firstOwner = await adapterA.acquireProbeLease(1, { leaseTtlMs: 50, circuit
 assert.ok(firstOwner);
 assert.equal((await adapterB.getBackendStates([1]))[0].circuit.state, "HALF_OPEN");
 assert.equal(await adapterB.acquireProbeLease(1, { leaseTtlMs: 50, circuitTtlMs: 5000 }), null, "Only one half-open probe owner is allowed");
+backend = (await adapterA.getBackendStates([1]))[0];
 await adapterA.recordBackendOutcome(1, true, {
   ownerToken: firstOwner,
+  probeStartedAt: now,
+  expectedHealthVersion: backend.health.version,
   failureThreshold: 2,
   recoveryThreshold: 2,
   cooldownMs: 100,
@@ -87,8 +90,11 @@ assert.equal(await adapterA.releaseProbeLease(1, firstOwner), true);
 
 const secondOwner = await adapterB.acquireProbeLease(1, { leaseTtlMs: 50, circuitTtlMs: 5000 });
 assert.ok(secondOwner);
+backend = (await adapterB.getBackendStates([1]))[0];
 await adapterB.recordBackendOutcome(1, true, {
   ownerToken: secondOwner,
+  probeStartedAt: now,
+  expectedHealthVersion: backend.health.version,
   failureThreshold: 2,
   recoveryThreshold: 2,
   cooldownMs: 100,
@@ -107,6 +113,85 @@ const replacementOwner = await adapterB.acquireProbeLease(2, { leaseTtlMs: 20, c
 assert.ok(replacementOwner);
 assert.equal(await adapterA.releaseProbeLease(2, expiringOwner), false, "Expired lease owner cannot release its replacement");
 assert.equal(await adapterB.releaseProbeLease(2, replacementOwner), true);
+
+storage.values.clear();
+now += 2000;
+await adapterA.recordBackendOutcome(3, true, { healthTtlMs: 120000, circuitTtlMs: 5000 });
+const discoveryIds = [];
+for (let attempt = 0; attempt < 8; attempt++) {
+  const reservation = await (attempt % 2 ? adapterB : adapterA).reserveNextDiscoveryProbe([1, 2, 3, 4, 5, 6, 7, 8], {
+    leaseTtlMs: 500,
+    cooldownTtlMs: 1500,
+    globalCooldownTtlMs: 1000,
+    circuitTtlMs: 5000,
+    healthTtlMs: 120000,
+  });
+  if (reservation) {
+    discoveryIds.push(reservation.id);
+    await (attempt % 2 ? adapterB : adapterA).recordBackendOutcome(reservation.id, true, {
+      ownerToken: reservation.ownerToken,
+      healthTtlMs: 120000,
+      circuitTtlMs: 5000,
+    });
+    await (attempt % 2 ? adapterB : adapterA).releaseProbeLease(reservation.id, reservation.ownerToken);
+  }
+  now += 1001;
+}
+assert.deepEqual(discoveryIds, [1, 2, 4, 5, 6, 7, 8], "One healthy backend does not prevent progressive discovery of UNKNOWN backends");
+
+storage.values.clear();
+const concurrentReservations = await Promise.all([
+  adapterA.reserveNextDiscoveryProbe([1, 2, 3], { globalCooldownTtlMs: 1000 }),
+  adapterB.reserveNextDiscoveryProbe([1, 2, 3], { globalCooldownTtlMs: 1000 }),
+]);
+assert.equal(concurrentReservations.filter(Boolean).length, 1, "Concurrent gateway instances share one discovery reservation");
+
+storage.values.clear();
+const staleHealthKey = adapterA.healthKey(1);
+clientA.setValue(staleHealthKey, JSON.stringify({ healthy: true, checkedAt: now - 121000 }), 500000);
+clientA.setValue(adapterA.circuitKey(1), JSON.stringify({ state: "CLOSED", failures: 0, successes: 0, openUntil: 0, owner: "" }), 5000);
+const staleReservation = await adapterB.reserveNextDiscoveryProbe([1], {
+  leaseTtlMs: 20,
+  cooldownTtlMs: 20,
+  globalCooldownTtlMs: 20,
+  healthTtlMs: 120000,
+  circuitTtlMs: 5000,
+});
+assert.equal(staleReservation?.id, 1, "Stale healthy records are eligible for a bounded probe");
+now += 21;
+const replacementReservation = await adapterA.reserveNextDiscoveryProbe([1], {
+  leaseTtlMs: 20,
+  cooldownTtlMs: 20,
+  globalCooldownTtlMs: 20,
+  healthTtlMs: 120000,
+  circuitTtlMs: 5000,
+});
+assert.ok(replacementReservation);
+const staleWrite = await adapterB.recordBackendOutcome(1, false, { ownerToken: staleReservation.ownerToken, healthTtlMs: 120000, circuitTtlMs: 5000 });
+assert.equal(staleWrite.applied, false, "Expired probe owner cannot overwrite state after lease replacement");
+assert.equal(await adapterA.releaseProbeLease(1, replacementReservation.ownerToken), true);
+
+storage.values.clear();
+const competingProbe = await adapterA.reserveNextDiscoveryProbe([1], {
+  leaseTtlMs: 100,
+  cooldownTtlMs: 100,
+  globalCooldownTtlMs: 100,
+  healthTtlMs: 120000,
+  circuitTtlMs: 5000,
+});
+assert.ok(competingProbe);
+now += 1;
+await adapterB.recordBackendOutcome(1, true, { healthTtlMs: 120000, circuitTtlMs: 5000 });
+const losingProbe = await adapterA.recordBackendOutcome(1, false, {
+  ownerToken: competingProbe.ownerToken,
+  probeStartedAt: competingProbe.probeStartedAt,
+  expectedHealthVersion: competingProbe.expectedHealthVersion,
+  healthTtlMs: 120000,
+  circuitTtlMs: 5000,
+});
+assert.equal(losingProbe.applied, false, "A failed probe cannot replace a newer healthy request observation");
+assert.equal((await adapterA.getBackendStates([1]))[0].healthy, true);
+await adapterA.releaseProbeLease(1, competingProbe.ownerToken);
 
 const roundRobin = await Promise.all(Array.from({ length: 12 }, (_, index) =>
   (index % 2 ? adapterA : adapterB).nextRoundRobinIndex("backends", 4)

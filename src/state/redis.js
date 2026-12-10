@@ -43,6 +43,8 @@ local cooldownMs = tonumber(ARGV[6])
 local healthTtl = tonumber(ARGV[7])
 local circuitTtl = tonumber(ARGV[8])
 local owner = ARGV[9]
+local probeStartedAt = tonumber(ARGV[10]) or 0
+local expectedHealthVersion = tonumber(ARGV[11]) or 0
 local circuitRaw = redis.call('GET', KEYS[2])
 local circuit
 if circuitRaw then
@@ -50,15 +52,26 @@ if circuitRaw then
 else
   circuit = { state = 'CLOSED', failures = 0, successes = 0, openedAt = 0, openUntil = 0, owner = '' }
 end
+local currentHealthRaw = redis.call('GET', KEYS[1])
+local currentHealth = currentHealthRaw and cjson.decode(currentHealthRaw) or nil
+local currentHealthVersion = tonumber(currentHealth and currentHealth.version or 0)
 
 local applied = true
+if owner ~= '' and redis.call('GET', KEYS[3]) ~= owner then
+  applied = false
+end
+if owner ~= '' then
+  if currentHealthVersion ~= expectedHealthVersion or (currentHealth and tonumber(currentHealth.checkedAt or 0) > probeStartedAt) then
+    applied = false
+  end
+end
 if circuit.state == 'HALF_OPEN' and circuit.owner ~= owner then
   applied = false
 end
 
 if applied then
   if healthy then
-    redis.call('SET', KEYS[1], cjson.encode({ healthy = true, checkedAt = now, responseTime = duration }), 'PX', healthTtl)
+    redis.call('SET', KEYS[1], cjson.encode({ healthy = true, checkedAt = now, responseTime = duration, version = currentHealthVersion + 1 }), 'PX', healthTtl)
     if circuit.state == 'OPEN' then
       applied = false
     elseif circuit.state == 'HALF_OPEN' then
@@ -75,7 +88,7 @@ if applied then
       circuit.successes = 0
     end
   else
-    redis.call('SET', KEYS[1], cjson.encode({ healthy = false, checkedAt = now, responseTime = duration }), 'PX', healthTtl)
+    redis.call('SET', KEYS[1], cjson.encode({ healthy = false, checkedAt = now, responseTime = duration, version = currentHealthVersion + 1 }), 'PX', healthTtl)
     if circuit.state == 'HALF_OPEN' or circuit.state == 'OPEN' then
       circuit.state = 'OPEN'
       circuit.failures = math.max(failureThreshold, circuit.failures or 0) + 1
@@ -98,6 +111,49 @@ if applied then
 end
 
 return cjson.encode({ state = circuit.state, failures = circuit.failures or 0, successes = circuit.successes or 0, openUntil = circuit.openUntil or 0, applied = applied })
+`;
+
+export const RESERVE_DISCOVERY_PROBE_SCRIPT = `
+local now = tonumber(ARGV[1])
+local count = tonumber(ARGV[2])
+local leaseTtl = tonumber(ARGV[3])
+local cooldownTtl = tonumber(ARGV[4])
+local circuitTtl = tonumber(ARGV[5])
+local healthTtl = tonumber(ARGV[6])
+local globalCooldownTtl = tonumber(ARGV[7])
+local tokenPrefix = ARGV[8]
+if redis.call('EXISTS', KEYS[1]) == 1 then
+  return { 0, '' }
+end
+local first = tonumber(redis.call('INCR', KEYS[2]))
+
+for offset = 0, count - 1 do
+  local candidate = ((first - 1 + offset) % count)
+  local base = 3 + candidate * 4
+  local healthRaw = redis.call('GET', KEYS[base])
+  local circuitRaw = redis.call('GET', KEYS[base + 1])
+  local leaseKey = KEYS[base + 2]
+  local cooldownKey = KEYS[base + 3]
+  local health = healthRaw and cjson.decode(healthRaw) or nil
+  local circuit = circuitRaw and cjson.decode(circuitRaw) or { state = 'UNKNOWN', failures = 0, successes = 0, openedAt = 0, openUntil = 0, owner = '' }
+  local freshHealthy = health and health.healthy == true and now - tonumber(health.checkedAt or 0) <= healthTtl and circuit.state == 'CLOSED'
+  local circuitReady = circuit.state ~= 'OPEN' or now >= tonumber(circuit.openUntil or 0)
+
+  if not freshHealthy and circuitReady and redis.call('EXISTS', leaseKey) == 0 and redis.call('EXISTS', cooldownKey) == 0 then
+    local token = tokenPrefix .. ':' .. tostring(now) .. ':' .. tostring(first) .. ':' .. tostring(candidate)
+    redis.call('SET', leaseKey, token, 'PX', leaseTtl, 'NX')
+    redis.call('SET', cooldownKey, token, 'PX', cooldownTtl, 'NX')
+    redis.call('SET', KEYS[1], token, 'PX', globalCooldownTtl, 'NX')
+    if circuit.state == 'OPEN' or circuit.state == 'HALF_OPEN' then
+      circuit.state = 'HALF_OPEN'
+      circuit.owner = token
+      redis.call('SET', KEYS[base + 1], cjson.encode(circuit), 'PX', circuitTtl)
+    end
+    return { candidate + 1, token, now, health and tonumber(health.version or 0) or 0 }
+  end
+end
+
+return { 0, '' }
 `;
 
 export const ACQUIRE_PROBE_LEASE_SCRIPT = `
@@ -212,6 +268,10 @@ export class RedisStateAdapter {
     return `${this.prefix}:lock:probe:${id}`;
   }
 
+  probeCooldownKey(id) {
+    return `${this.prefix}:cooldown:probe:${id}`;
+  }
+
   async consumeRateLimit(clientHash, { capacity, initialTokens, refillRate, cost = 1, ttlMs = 3600000 }) {
     return this.getClient().eval(
       RATE_LIMIT_SCRIPT,
@@ -238,11 +298,11 @@ export class RedisStateAdapter {
     });
   }
 
-  async recordBackendOutcome(id, healthy, { responseTime = 0, failureThreshold = 3, recoveryThreshold = 2, cooldownMs = 30000, healthTtlMs = 120000, circuitTtlMs = 86400000, ownerToken = "" } = {}) {
+  async recordBackendOutcome(id, healthy, { responseTime = 0, failureThreshold = 3, recoveryThreshold = 2, cooldownMs = 30000, healthTtlMs = 120000, circuitTtlMs = 86400000, ownerToken = "", probeStartedAt = 0, expectedHealthVersion = 0 } = {}) {
     const result = await this.getClient().eval(
       RECORD_BACKEND_OUTCOME_SCRIPT,
-      [this.healthKey(id), this.circuitKey(id)],
-      [this.now(), healthy ? 1 : 0, responseTime, failureThreshold, recoveryThreshold, cooldownMs, healthTtlMs, circuitTtlMs, ownerToken]
+      [this.healthKey(id), this.circuitKey(id), this.probeLeaseKey(id)],
+      [this.now(), healthy ? 1 : 0, responseTime, failureThreshold, recoveryThreshold, cooldownMs, healthTtlMs, circuitTtlMs, ownerToken, probeStartedAt, expectedHealthVersion]
     );
     return this.parseJson(result);
   }
@@ -255,6 +315,28 @@ export class RedisStateAdapter {
       [this.now(), token, leaseTtlMs, circuitTtlMs]
     );
     return Number(result?.[0]) === 1 ? token : null;
+  }
+
+  async reserveNextDiscoveryProbe(ids, { leaseTtlMs = 10000, cooldownTtlMs = 15000, globalCooldownTtlMs = 1000, circuitTtlMs = 86400000, healthTtlMs = 120000 } = {}) {
+    if (!ids.length) return null;
+    const cursorKey = `${this.prefix}:scheduler:probe-discovery`;
+    const globalCooldownKey = `${this.prefix}:cooldown:probe-discovery`;
+    const keys = [globalCooldownKey, cursorKey];
+    for (const id of ids) {
+      keys.push(this.healthKey(id), this.circuitKey(id), this.probeLeaseKey(id), this.probeCooldownKey(id));
+    }
+    const result = await this.getClient().eval(
+      RESERVE_DISCOVERY_PROBE_SCRIPT,
+      keys,
+      [this.now(), ids.length, leaseTtlMs, cooldownTtlMs, circuitTtlMs, healthTtlMs, globalCooldownTtlMs, this.tokenFactory()]
+    );
+    const index = Number(result?.[0]) - 1;
+    return index >= 0 && index < ids.length ? {
+      id: ids[index],
+      ownerToken: result[1],
+      probeStartedAt: Number(result[2]),
+      expectedHealthVersion: Number(result[3] || 0),
+    } : null;
   }
 
   async releaseProbeLease(id, token) {

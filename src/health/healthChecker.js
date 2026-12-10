@@ -1,4 +1,5 @@
 import axios from "axios";
+import { waitUntil } from "@vercel/functions";
 import { config } from "../config/index.js";
 import { backendRegistry } from "../core/backendRegistry.js";
 
@@ -22,12 +23,19 @@ class HealthChecker {
     }
   }
 
-  async probeServer(server) {
+  async probeServer(server, reservedOwnerToken = null, reservedStartedAt = 0, expectedHealthVersion = null) {
     if (!config.backendSharedSecret) {
       throw new Error("BACKEND_SHARED_SECRET is required");
     }
 
-    const ownerToken = await backendRegistry.acquireProbeLease(server.id);
+    let probeStartedAt = reservedStartedAt;
+    let expectedVersion = expectedHealthVersion;
+    if (!reservedOwnerToken) {
+      const currentState = (await backendRegistry.getSharedServers()).find((state) => state.id === server.id);
+      probeStartedAt = Date.now();
+      expectedVersion = Number(currentState?.health?.version || 0);
+    }
+    const ownerToken = reservedOwnerToken || await backendRegistry.acquireProbeLease(server.id);
     if (!ownerToken) return { server, healthy: false, skipped: true };
 
     const startedAt = Date.now();
@@ -39,11 +47,11 @@ class HealthChecker {
       });
       const responseTime = Date.now() - startedAt;
       const healthy = response.status >= 200 && response.status < 300;
-      await backendRegistry.updateSharedServerHealth(server.id, healthy, responseTime, ownerToken);
+      await backendRegistry.updateSharedServerHealth(server.id, healthy, responseTime, ownerToken, probeStartedAt, expectedVersion || 0);
       return { server, healthy };
     } catch (error) {
       const responseTime = Date.now() - startedAt;
-      await backendRegistry.updateSharedServerHealth(server.id, false, responseTime, ownerToken);
+      await backendRegistry.updateSharedServerHealth(server.id, false, responseTime, ownerToken, probeStartedAt, expectedVersion || 0);
       return { server, healthy: false };
     } finally {
       await backendRegistry.releaseProbeLease(server.id, ownerToken);
@@ -51,12 +59,16 @@ class HealthChecker {
   }
 
   async probeOne() {
-    const servers = await backendRegistry.getSharedServers();
-    if (servers.length === 0) return null;
-    const candidates = servers.filter((server) => !server.healthy);
-    if (candidates.length === 0) return null;
-    const candidate = candidates[Math.floor(Math.random() * candidates.length)];
-    return this.probeServer(candidate);
+    const reservation = await backendRegistry.reserveNextDiscoveryProbe();
+    if (!reservation) return null;
+    return this.probeServer(reservation.server, reservation.ownerToken, reservation.probeStartedAt, reservation.expectedHealthVersion);
+  }
+
+  triggerDiscovery() {
+    const probe = this.probeOne().catch(() => {});
+    if (process.env.VERCEL === "1") {
+      waitUntil(probe);
+    }
   }
 
   async checkAll() {

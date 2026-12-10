@@ -505,11 +505,13 @@ async function runLoadTests() {
 
     await new Promise((resolve) => setTimeout(resolve, 5));
     const probeResult = await healthChecker.probeServer(backendRegistry.getServerById(1));
-    const recovered = probeResult.healthy && (await backendRegistry.getSharedHealthyServers()).some((server) => server.id === 1);
+    const sharedAfterProbe = await backendRegistry.getSharedServers();
+    const backendOneAfterProbe = sharedAfterProbe.find((server) => server.id === 1);
+    const recovered = probeResult.healthy && backendOneAfterProbe?.healthy;
     config.healthCheck.circuitCooldownMs = previousCooldown;
     config.healthCheck.recoveryThreshold = previousRecoveryThreshold;
     assertTest("Test 3f: Circuit breaker recovery restores backend",
-      recovered, "Server 1 did not recover within test window");
+      recovered, `Probe: ${JSON.stringify(probeResult)}, shared backend: ${JSON.stringify(backendOneAfterProbe)}`);
 
     // 3g: Client disconnect aborts upstream
     resetAllBackends();

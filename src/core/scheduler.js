@@ -50,19 +50,28 @@ class Scheduler {
   }
 
   async selectSharedServer(algorithm = "random") {
-    const healthyServers = await backendRegistry.getSharedHealthyServers();
+    const allServers = await backendRegistry.getSharedServers();
+    const healthyServers = allServers.filter((server) => server.healthy);
     if (healthyServers.length === 0) return null;
 
     const normalizedAlgorithm = String(algorithm || "random").trim().toLowerCase();
+    let selected;
     if (["round-robin", "round_robin", "roundrobin"].includes(normalizedAlgorithm)) {
       const index = await redisState.nextRoundRobinIndex("backends", healthyServers.length);
-      return healthyServers[index];
+      selected = healthyServers[index];
+    } else {
+      if (!["random", ""].includes(normalizedAlgorithm)) {
+        console.warn(`[Scheduler] Unsupported algorithm "${algorithm}". Falling back to random.`);
+      }
+      selected = this.selectRandom(healthyServers);
     }
 
-    if (!["random", ""].includes(normalizedAlgorithm)) {
-      console.warn(`[Scheduler] Unsupported algorithm "${algorithm}". Falling back to random.`);
-    }
-    return this.selectRandom(healthyServers);
+    const now = Date.now();
+    const discoveryNeeded = allServers.some((server) =>
+      !server.health ||
+      (server.circuitState === "OPEN" && now >= Number(server.circuitOpenUntil || 0))
+    );
+    return { ...selected, _discoveryNeeded: discoveryNeeded };
   }
 
   /**

@@ -181,9 +181,11 @@ class BackendRegistry {
       return {
         ...server,
         healthy,
+        health: shared?.health || null,
         state: healthy ? "HEALTHY" : (shared?.health?.healthy === false ? "UNHEALTHY" : "UNKNOWN"),
         circuitState,
         circuitOpenTime: shared?.circuit?.openedAt || null,
+        circuitOpenUntil: shared?.circuit?.openUntil || 0,
         responseTime: shared?.health?.responseTime ?? null,
         lastCheckTime: shared?.health?.checkedAt ?? null,
         activeConnections: 0,
@@ -196,7 +198,7 @@ class BackendRegistry {
     return servers.filter((server) => server.healthy);
   }
 
-  async updateSharedServerHealth(id, isHealthy, responseTime = null, ownerToken = "") {
+  async updateSharedServerHealth(id, isHealthy, responseTime = null, ownerToken = "", probeStartedAt = 0, expectedHealthVersion = 0) {
     return redisState.recordBackendOutcome(id, isHealthy, {
       responseTime,
       failureThreshold: config.healthCheck.failureThreshold,
@@ -205,6 +207,8 @@ class BackendRegistry {
       healthTtlMs: config.healthCheck.freshnessTtlMs,
       circuitTtlMs: config.healthCheck.circuitTtlMs,
       ownerToken,
+      probeStartedAt,
+      expectedHealthVersion,
     });
   }
 
@@ -213,6 +217,27 @@ class BackendRegistry {
       leaseTtlMs: config.healthCheck.probeLeaseMs,
       circuitTtlMs: config.healthCheck.circuitTtlMs,
     });
+  }
+
+  async reserveNextDiscoveryProbe() {
+    const reservation = await redisState.reserveNextDiscoveryProbe(
+      this.servers.map((server) => server.id),
+      {
+        leaseTtlMs: config.healthCheck.probeLeaseMs,
+        cooldownTtlMs: config.healthCheck.probeBackendCooldownMs,
+        globalCooldownTtlMs: config.healthCheck.probeDiscoveryCooldownMs,
+        circuitTtlMs: config.healthCheck.circuitTtlMs,
+        healthTtlMs: config.healthCheck.freshnessTtlMs,
+      }
+    );
+    if (!reservation) return null;
+    const server = this.getServerById(reservation.id);
+    return server ? {
+      server,
+      ownerToken: reservation.ownerToken,
+      probeStartedAt: reservation.probeStartedAt,
+      expectedHealthVersion: reservation.expectedHealthVersion,
+    } : null;
   }
 
   async releaseProbeLease(id, ownerToken) {

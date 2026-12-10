@@ -179,6 +179,8 @@ export async function proxyHandler(req, res) {
     if (!server) {
       const probe = await healthChecker.probeOne();
       if (probe?.healthy) server = await scheduler.selectSharedServer(config.algorithm);
+    } else if (server._discoveryNeeded) {
+      healthChecker.triggerDiscovery();
     }
   } catch {
     return res.status(503).json({

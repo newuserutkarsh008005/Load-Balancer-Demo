@@ -9,6 +9,7 @@
   "type": "module",
   "dependencies": {
     "@upstash/redis": "^1.41.1",
+    "@vercel/functions": "^3.13.0",
     "axios": "^1.20.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
@@ -16,7 +17,7 @@
     "nodemon": "^3.1.14"
   },
   "scripts": {
-    "test": "node tests/integration/phase2.test.js && node tests/integration/phase2_hardening.test.js && node tests/integration/phase3_algorithms.test.js && node tests/integration/phase4_proxy.test.js && node tests/integration/redis_state.test.js && node tests/integration/vercel_entrypoint.test.js",
+    "test": "node tests/integration/phase2.test.js && node tests/integration/phase2_hardening.test.js && node tests/integration/phase3_algorithms.test.js && node tests/integration/phase4_proxy.test.js && node tests/integration/redis_state.test.js && node tests/integration/passive_health_discovery.test.js && node tests/integration/vercel_entrypoint.test.js",
     "dev": "nodemon src/server/index.js",
     "start": "node src/server/index.js"
   }

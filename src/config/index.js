@@ -45,6 +45,8 @@ export const config = {
     circuitTtlMs: 86400000,
     circuitCooldownMs: 30000,
     probeLeaseMs: 10000,
+    probeDiscoveryCooldownMs: 1000,
+    probeBackendCooldownMs: 15000,
   },
   algorithm: process.env.LOAD_BALANCING_ALGORITHM || "random",
 };

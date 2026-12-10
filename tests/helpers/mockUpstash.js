@@ -1,6 +1,7 @@
 import {
   ACQUIRE_PROBE_LEASE_SCRIPT,
   RATE_LIMIT_SCRIPT,
+  RESERVE_DISCOVERY_PROBE_SCRIPT,
   RECORD_BACKEND_OUTCOME_SCRIPT,
   RELEASE_PROBE_LEASE_SCRIPT,
 } from "../../src/state/redis.js";
@@ -50,6 +51,7 @@ export class MockUpstashClient {
     if (script === RATE_LIMIT_SCRIPT) return this.evalRateLimit(keys, args);
     if (script === RECORD_BACKEND_OUTCOME_SCRIPT) return this.evalOutcome(keys, args);
     if (script === ACQUIRE_PROBE_LEASE_SCRIPT) return this.evalAcquireLease(keys, args);
+    if (script === RESERVE_DISCOVERY_PROBE_SCRIPT) return this.evalReserveDiscovery(keys, args);
     if (script === RELEASE_PROBE_LEASE_SCRIPT) return this.evalReleaseLease(keys, args);
     throw new Error("Unexpected Redis script in mock");
   }
@@ -68,15 +70,20 @@ export class MockUpstashClient {
     return [allowed ? 1 : 0, retryAfter];
   }
 
-  evalOutcome([healthKey, circuitKey], args) {
+  evalOutcome([healthKey, circuitKey, leaseKey], args) {
     const [now, healthyValue, responseTime, failureThreshold, recoveryThreshold, cooldownMs, healthTtl, circuitTtl] = args.slice(0, 8).map(Number);
     const owner = args[8] || "";
+    const probeStartedAt = Number(args[9] || 0);
+    const expectedHealthVersion = Number(args[10] || 0);
     const healthy = healthyValue === 1;
     const circuit = this.parse(this.valueFor(circuitKey)) || this.defaultCircuit();
-    let applied = !(circuit.state === "HALF_OPEN" && circuit.owner !== owner);
+    const latestHealth = this.parse(this.valueFor(healthKey));
+    const currentHealthVersion = Number(latestHealth?.version || 0);
+    const superseded = owner && (currentHealthVersion !== expectedHealthVersion || (probeStartedAt > 0 && latestHealth && Number(latestHealth.checkedAt) > probeStartedAt));
+    let applied = (!owner || this.valueFor(leaseKey) === owner) && !superseded && !(circuit.state === "HALF_OPEN" && circuit.owner !== owner);
 
     if (applied) {
-      this.setValue(healthKey, JSON.stringify({ healthy, checkedAt: now, responseTime }), healthTtl);
+      this.setValue(healthKey, JSON.stringify({ healthy, checkedAt: now, responseTime, version: currentHealthVersion + 1 }), healthTtl);
       if (healthy && circuit.state === "OPEN") {
         applied = false;
       } else if (healthy && circuit.state === "HALF_OPEN") {
@@ -110,6 +117,37 @@ export class MockUpstashClient {
       this.setValue(circuitKey, JSON.stringify(circuit), circuitTtl);
     }
     return JSON.stringify({ ...circuit, applied });
+  }
+
+  evalReserveDiscovery(keys, args) {
+    const [now, count, leaseTtl, cooldownTtl, circuitTtl, healthTtl, globalCooldownTtl, tokenPrefix] = args;
+    if (this.valueFor(keys[0])) return [0, ""];
+
+    const cursor = Number(this.valueFor(keys[1]) || 0) + 1;
+    this.setValue(keys[1], String(cursor));
+    for (let offset = 0; offset < Number(count); offset++) {
+      const candidate = (cursor - 1 + offset) % Number(count);
+      const base = 2 + candidate * 4;
+      const health = this.parse(this.valueFor(keys[base]));
+      const circuit = this.parse(this.valueFor(keys[base + 1])) || this.defaultCircuit();
+      const leaseKey = keys[base + 2];
+      const cooldownKey = keys[base + 3];
+      const freshHealthy = health?.healthy === true && Number(now) - Number(health.checkedAt || 0) <= Number(healthTtl) && circuit.state === "CLOSED";
+      const circuitReady = circuit.state !== "OPEN" || Number(now) >= Number(circuit.openUntil || 0);
+      if (freshHealthy || !circuitReady || this.valueFor(leaseKey) || this.valueFor(cooldownKey)) continue;
+
+      const token = `${tokenPrefix}:${now}:${cursor}:${candidate}`;
+      this.setValue(leaseKey, token, Number(leaseTtl));
+      this.setValue(cooldownKey, token, Number(cooldownTtl));
+      this.setValue(keys[0], token, Number(globalCooldownTtl));
+      if (circuit.state === "OPEN" || circuit.state === "HALF_OPEN") {
+        circuit.state = "HALF_OPEN";
+        circuit.owner = token;
+        this.setValue(keys[base + 1], JSON.stringify(circuit), Number(circuitTtl));
+      }
+      return [candidate + 1, token, now, Number(health?.version || 0)];
+    }
+    return [0, ""];
   }
 
   evalAcquireLease([circuitKey, leaseKey], args) {
