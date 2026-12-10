@@ -1,77 +1,43 @@
-const mp = new Map();
+import { config } from "../config/index.js";
+import { redisState } from "../state/redis.js";
 
-// Rate limiter configuration
-const BUCKET_CAPACITY = 200;
-const INITIAL_TOKENS = 100;
-const REFILL_RATE = 3; // tokens per second
-const COST_PER_REQUEST = 1;
-const IP_EXPIRY_MS = 60 * 60 * 1000; // 1 hour expiry for inactive IPs
+const PUBLIC_HEALTH_PATHS = new Set([
+  "/api/v1/health",
+  "/api/v1/gateway/health",
+]);
 
-function checkStatus(ip) {
-    return mp.has(ip);
-}
+export async function rateLimiter(req, res, next) {
+  const path = (req.originalUrl || req.url).split("?")[0];
+  if (PUBLIC_HEALTH_PATHS.has(path)) return next();
 
-function checkIpStatus(ip) {
-    const obj = mp.get(ip);
-    const currentTime = Date.now();
-
-    // Check if IP entry has expired
-    if (currentTime - obj.lastRefill > IP_EXPIRY_MS) {
-        mp.delete(ip);
-        return false; // Allow request after expiry cleanup
+  try {
+    if (!config.rateLimit.hashSecret) {
+      throw new Error("RATE_LIMIT_HASH_SECRET is required");
     }
 
-    const elapsedSeconds = (currentTime - obj.lastRefill) / 1000;
-
-    let newTokens = obj.token + (elapsedSeconds * REFILL_RATE);
-    if (newTokens > BUCKET_CAPACITY) {
-        newTokens = BUCKET_CAPACITY;
-    }
-
-    obj.lastRefill = currentTime;
-
-    if (newTokens >= COST_PER_REQUEST) {
-        obj.token = newTokens - COST_PER_REQUEST;
-        return true;
-    }
-
-    obj.token = newTokens;
-    return false;
-}
-
-/**
- * Cleanup expired IP entries from the rate limiter map.
- * Should be called periodically to prevent unbounded memory growth.
- */
-function cleanupExpiredEntries() {
-    const currentTime = Date.now();
-    for (const [ip, obj] of mp.entries()) {
-        if (currentTime - obj.lastRefill > IP_EXPIRY_MS) {
-            mp.delete(ip);
-        }
-    }
-}
-
-export function rateLimiter(req, res, next) {
-    // Periodic cleanup to prevent memory growth
-    cleanupExpiredEntries();
-
-    const ip = req.ip || req.socket.remoteAddress || "127.0.0.1";
-
-    if (!checkStatus(ip)) {
-        mp.set(ip, {
-            token: INITIAL_TOKENS - COST_PER_REQUEST,
-            lastRefill: Date.now()
-        });
-        return next();
-    }
-
-    if (checkIpStatus(ip)) {
-        return next();
-    }
-
-    return res.status(429).json({
-        error: "Too Many Requests",
-        message: "Rate limit exceeded. Please try again later."
+    const identity = req.ip || req.socket?.remoteAddress || "unknown";
+    const clientHash = redisState.hashClientIdentity(identity, config.rateLimit.hashSecret);
+    const result = await redisState.consumeRateLimit(clientHash, {
+      capacity: config.rateLimit.capacity,
+      initialTokens: config.rateLimit.initialTokens,
+      refillRate: config.rateLimit.refillRate,
+      cost: config.rateLimit.cost,
+      ttlMs: config.rateLimit.idleTtlMs,
     });
+    const allowed = Number(result?.[0]) === 1;
+
+    if (allowed) return next();
+
+    const retryAfter = Math.max(1, Number(result?.[1]) || 1);
+    res.setHeader("Retry-After", String(retryAfter));
+    return res.status(429).json({
+      error: "Too Many Requests",
+      message: "Rate limit exceeded. Please try again later.",
+    });
+  } catch {
+    return res.status(503).json({
+      error: "Service Unavailable",
+      message: "Gateway coordination is temporarily unavailable.",
+    });
+  }
 }

@@ -5,12 +5,15 @@ import { backendRegistry } from "../../src/core/backendRegistry.js";
 import { scheduler } from "../../src/core/scheduler.js";
 import { proxyHandler } from "../../src/proxy/proxyHandler.js";
 import { config } from "../../src/config/index.js";
+import { installMockUpstash } from "../helpers/mockUpstash.js";
 
 const PORT = 9878;
 let gatewayServer;
 const mockUpstreamServers = [];
+const mockRedis = installMockUpstash();
 
 function resetAllBackends() {
+  mockRedis.storage.values.clear();
   scheduler.reset();
   backendRegistry.resetConnections();
   for (const s of backendRegistry.getAllServers()) {
@@ -116,6 +119,8 @@ async function runSecurityTests() {
 
   // Configure shared secret for tests
   config.backendSharedSecret = "test-secret-phase6";
+  config.rateLimit.hashSecret = "test-rate-limit-secret";
+  config.algorithm = "round-robin";
 
   await startMockUpstreams();
 
@@ -142,26 +147,32 @@ async function runSecurityTests() {
   }
 
   try {
-    // Test 1: Missing X-Internal-Service-Auth header returns 401
+    // Frontend calls do not require the gateway-to-backend secret.
     resetAllBackends();
     const noAuth = await makeRequest("/api/v1/tutor/chat", "POST", {}, { message: "test" });
-    assertTest("Test 1: Missing auth header → 401", noAuth.status === 401 && noAuth.body.error === "Unauthorized", `Got ${noAuth.status}: ${JSON.stringify(noAuth.body)}`);
+    assertTest("Test 1: Missing client auth header → accepted", noAuth.status === 200, `Got ${noAuth.status}: ${JSON.stringify(noAuth.body)}`);
 
     // Test 2: Invalid X-Internal-Service-Auth header returns 401
     resetAllBackends();
     const invalidAuth = await makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": "wrong-secret" }, { message: "test" });
-    assertTest("Test 2: Invalid auth header → 401", invalidAuth.status === 401 && invalidAuth.body.error === "Unauthorized", `Got ${invalidAuth.status}: ${JSON.stringify(invalidAuth.body)}`);
+    assertTest("Test 2: Client-supplied internal secret does not gate request", invalidAuth.status === 200, `Got ${invalidAuth.status}: ${JSON.stringify(invalidAuth.body)}`);
 
     // Test 3: Valid auth header allows request through
     resetAllBackends();
-    const validAuth = await makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, { message: "test" });
+    const validAuth = await makeRequest("/api/v1/tutor/chat", "POST", {}, { message: "test" });
     assertTest("Test 3: Valid auth header → 200", validAuth.status === 200 && validAuth.body.serverId, `Got ${validAuth.status}: ${JSON.stringify(validAuth.body)}`);
 
     // Test 4: Internal secret is injected into upstream requests (not exposed to clients)
     resetAllBackends();
-    const headersRes = await makeRequest("/api/v1/headers", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const headersRes = await makeRequest("/api/v1/headers", "GET", { "X-Internal-Service-Auth": "client-spoof" });
     assertTest("Test 4a: Upstream receives internal auth", headersRes.body.receivedHeaders["x-internal-service-auth"] === config.backendSharedSecret, `Upstream got: ${headersRes.body.receivedHeaders["x-internal-service-auth"]}`);
     assertTest("Test 4b: Response does NOT expose internal auth", headersRes.headers["x-internal-service-auth"] === undefined, `Response header leaked: ${headersRes.headers["x-internal-service-auth"]}`);
+
+    const configuredSecret = config.backendSharedSecret;
+    config.backendSharedSecret = undefined;
+    const missingGatewaySecret = await makeRequest("/api/v1/tutor/chat", "POST", {}, { message: "test" });
+    assertTest("Test 4c: Missing gateway secret fails closed", missingGatewaySecret.status === 503, `Got ${missingGatewaySecret.status}`);
+    config.backendSharedSecret = configuredSecret;
 
     // Test 5: SSRF prevention - URL validation by backend registry
     resetAllBackends();
@@ -201,15 +212,15 @@ async function runSecurityTests() {
 
     // Test 7: Encoded path traversal attempts blocked
     resetAllBackends();
-    const traversal1 = await makeRequest("/api/v1/../etc/passwd", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const traversal1 = await makeRequest("/api/v1/../etc/passwd", "GET");
     assertTest("Test 7a: Path traversal ../ → blocked (400/404)", traversal1.status === 400 || traversal1.status === 404, `Got ${traversal1.status}`);
-    const traversal2 = await makeRequest("/api/v1/%2e%2e%2fetc%2fpasswd", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const traversal2 = await makeRequest("/api/v1/%2e%2e%2fetc%2fpasswd", "GET");
     assertTest("Test 7b: URL-encoded traversal → 400", traversal2.status === 400, `Got ${traversal2.status}`);
-    const traversal3 = await makeRequest("/api/v1/..%2f..%2fetc%2fpasswd", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const traversal3 = await makeRequest("/api/v1/..%2f..%2fetc%2fpasswd", "GET");
     assertTest("Test 7c: Mixed encoded traversal → 400", traversal3.status === 400, `Got ${traversal3.status}`);
-    const traversal4 = await makeRequest("/api/v1/subdir/../../../etc/passwd", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const traversal4 = await makeRequest("/api/v1/subdir/../../../etc/passwd", "GET");
     assertTest("Test 7d: Deep traversal → blocked (400/404)", traversal4.status === 400 || traversal4.status === 404, `Got ${traversal4.status}`);
-    const validPath = await makeRequest("/api/v1/tutor/chat", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const validPath = await makeRequest("/api/v1/tutor/chat", "GET");
     assertTest("Test 7e: Valid path → 200/503 (depending on backend)", validPath.status === 200 || validPath.status === 503, `Got ${validPath.status}`);
 
     // Test 8: CORS preflight and unauthorized origins
@@ -237,7 +248,7 @@ async function runSecurityTests() {
     const rateLimitTests = 50;
     const promises = [];
     for (let i = 0; i < rateLimitTests; i++) {
-      promises.push(makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, { msg: i }));
+      promises.push(makeRequest("/api/v1/tutor/chat", "POST", {}, { msg: i }));
       // Small delay to avoid overwhelming the server
       await new Promise(r => setTimeout(r, 5));
     }
@@ -252,12 +263,12 @@ async function runSecurityTests() {
     // Test 10: Request size limits - JSON body
     resetAllBackends();
     const largeJson = "x".repeat(2 * 1024 * 1024); // 2MB JSON
-    const largeJsonRes = await makeRequest("/api/v1/large", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, largeJson);
+    const largeJsonRes = await makeRequest("/api/v1/large", "POST", {}, largeJson);
     assertTest("Test 10a: Oversized JSON body rejected", largeJsonRes.status === 413 || largeJsonRes.status === 500, `Got ${largeJsonRes.status}`);
 
     // Test 11: Security headers present
     resetAllBackends();
-    const securityHeaders = await makeRequest("/api/v1/headers", "GET", { "X-Internal-Service-Auth": config.backendSharedSecret });
+    const securityHeaders = await makeRequest("/api/v1/headers", "GET");
     // Note: security headers are set by the proxy layer, but upstream may not echo them.
     // Check that the proxy sets them on outgoing responses. These headers should be present
     // in the proxy's response from earlier tests, but the upstream response may not carry them.
@@ -266,7 +277,7 @@ async function runSecurityTests() {
 
     // Test 12: Request logging never exposes secrets
     resetAllBackends();
-    const secretTest = await makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, { test: "secret" });
+    const secretTest = await makeRequest("/api/v1/tutor/chat", "POST", {}, { test: "secret" });
     assertTest("Test 12: Request with secret processes normally", secretTest.status === 200 || secretTest.status === 503);
 
     // Test 13: Health check endpoint does not require auth (public)

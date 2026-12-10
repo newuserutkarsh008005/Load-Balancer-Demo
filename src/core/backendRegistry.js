@@ -1,4 +1,5 @@
 import { config } from "../config/index.js";
+import { redisState } from "../state/redis.js";
 
 /**
  * Circuit breaker states for a backend.
@@ -30,8 +31,6 @@ export const URLValidationResult = {
 class BackendRegistry {
   constructor() {
     this.servers = [];
-    this.healthCheckInterval = null;
-    this.healthCheckTimeout = null;
     this.initialize();
   }
 
@@ -168,6 +167,58 @@ class BackendRegistry {
     return this.servers.filter((s) => s.healthy && s.circuitState !== CircuitState.OPEN);
   }
 
+  async getSharedServers() {
+    const sharedStates = await redisState.getBackendStates(
+      this.servers.map((server) => server.id),
+      { healthTtlMs: config.healthCheck.freshnessTtlMs }
+    );
+    const statesById = new Map(sharedStates.map((state) => [state.id, state]));
+
+    return this.servers.map((server) => {
+      const shared = statesById.get(server.id);
+      const circuitState = shared?.circuit?.state || "UNKNOWN";
+      const healthy = Boolean(shared?.healthy && circuitState === CircuitState.CLOSED);
+      return {
+        ...server,
+        healthy,
+        state: healthy ? "HEALTHY" : (shared?.health?.healthy === false ? "UNHEALTHY" : "UNKNOWN"),
+        circuitState,
+        circuitOpenTime: shared?.circuit?.openedAt || null,
+        responseTime: shared?.health?.responseTime ?? null,
+        lastCheckTime: shared?.health?.checkedAt ?? null,
+        activeConnections: 0,
+      };
+    });
+  }
+
+  async getSharedHealthyServers() {
+    const servers = await this.getSharedServers();
+    return servers.filter((server) => server.healthy);
+  }
+
+  async updateSharedServerHealth(id, isHealthy, responseTime = null, ownerToken = "") {
+    return redisState.recordBackendOutcome(id, isHealthy, {
+      responseTime,
+      failureThreshold: config.healthCheck.failureThreshold,
+      recoveryThreshold: config.healthCheck.recoveryThreshold,
+      cooldownMs: config.healthCheck.circuitCooldownMs,
+      healthTtlMs: config.healthCheck.freshnessTtlMs,
+      circuitTtlMs: config.healthCheck.circuitTtlMs,
+      ownerToken,
+    });
+  }
+
+  async acquireProbeLease(id) {
+    return redisState.acquireProbeLease(id, {
+      leaseTtlMs: config.healthCheck.probeLeaseMs,
+      circuitTtlMs: config.healthCheck.circuitTtlMs,
+    });
+  }
+
+  async releaseProbeLease(id, ownerToken) {
+    return redisState.releaseProbeLease(id, ownerToken);
+  }
+
   getServerById(id) {
     return this.servers.find((s) => s.id === id);
   }
@@ -229,6 +280,8 @@ class BackendRegistry {
         server.state = "UNHEALTHY";
       }
     }
+
+    void this.updateSharedServerHealth(id, isHealthy, responseTime).catch(() => {});
   }
 
   /**
@@ -248,6 +301,7 @@ class BackendRegistry {
       server.consecutiveFailures += 1;
       server.consecutiveSuccesses = 0;
     }
+    void this.updateSharedServerHealth(id, healthy, null).catch(() => {});
   }
 
   /**
@@ -309,128 +363,6 @@ class BackendRegistry {
     }
   }
 
-  /**
-   * Start periodic health checking for all backends.
-   * Returns the interval ID for potential later clearing.
-   */
-  startHealthCheck() {
-    // Clear any existing interval
-    if (this.healthCheckInterval) {
-      clearInterval(this.healthCheckInterval);
-    }
-
-    const interval = config.healthCheck.interval || 30000;
-    const timeout = config.healthCheck.timeout || 5000;
-    const failureThreshold = config.healthCheck.failureThreshold || 3;
-    const recoveryThreshold = config.healthCheck.recoveryThreshold || 2;
-
-    // Store config values on the registry for use by health check handler
-    this.healthCheckTimeout = timeout;
-    this.healthCheckInterval = setInterval(() => this._runHealthCheckCycle(), interval);
-
-    // Also set up periodic cleanup of expired rate limiter entries
-    if (!this.rateLimiterCleanupInterval) {
-      this.rateLimiterCleanupInterval = setInterval(() => {
-        // Note: rateLimiter.cleanupExpiredEntries() is called per-request
-        // This is just a backup cleanup if needed
-      }, 60000); // every minute
-    }
-
-    console.log(`[BackendRegistry] Health check started: interval=${interval}ms, timeout=${timeout}ms, failureThreshold=${failureThreshold}, recoveryThreshold=${recoveryThreshold}`);
-    return this.healthCheckInterval;
-  }
-
-  _runHealthCheckCycle() {
-    const healthyServers = this.getHealthyServers();
-    // Probe each server, but limit concurrent probes to avoid overwhelming
-    const maxConcurrentProbes = config.healthCheck.maxConcurrentProbes || healthyServers.length;
-
-    // Process servers in batches to avoid too many concurrent connections
-    let probedCount = 0;
-
-    const serversToProbe = healthyServers.slice(0, maxConcurrentProbes);
-
-    for (const server of serversToProbe) {
-      setImmediate(() => this._probeServerHealth(server));
-      probedCount++;
-      if (probedCount >= maxConcurrentProbes) break;
-    }
-
-    // Continue probing remaining servers on next cycle
-    if (healthyServers.length > maxConcurrentProbes) {
-      // Will be handled in next interval
-    }
-  }
-
-  /**
-   * Probe a single backend's health.
-   */
-  async _probeServerHealth(server) {
-    try {
-      const abortController = new AbortController();
-      const timeoutId = setTimeout(() => {
-        abortController.abort();
-      }, this.healthCheckTimeout || 5000);
-
-      const response = await fetch(server.healthCheckUrl, {
-        method: "GET",
-        headers: {
-          "X-Internal-Service-auth": config.backendSharedSecret
-        },
-        signal: abortController.signal
-      });
-
-      clearTimeout(timeoutId);
-
-      const isHealthy = response.ok;
-      await this._handleHealthCheckResult(server, isHealthy, this.healthCheckTimeout || 5000);
-    } catch (err) {
-      let isHealthy = false;
-      let errorName = "unknown";
-
-      if (err.name === "AbortError" || err.code === "ETIMEDOUT") {
-        isHealthy = false;
-        errorName = "timeout";
-      } else if (err.code === "ENOTFOUND" || err.code === "ECONNREFUSED") {
-        isHealthy = false;
-        errorName = "connection error";
-      } else {
-        isHealthy = false;
-        errorName = err.message || "unknown";
-      }
-
-      await this._handleHealthCheckResult(server, isHealthy, this.healthCheckTimeout || 5000, errorName);
-    }
-  }
-
-  /**
-   * Handle the health check result and update server state.
-   */
-  async _handleHealthCheckResult(server, isHealthy, responseTimeMs, errorName = null) {
-    // Record probe result for circuit breaker
-    const status = isHealthy ? ProbeStatus.SUCCESS : ProbeStatus.FAILURE;
-    this.recordProbeResult(server.id, status, responseTimeMs);
-
-    // Update health status
-    this.updateServerHealth(server.id, isHealthy, responseTimeMs, "healthCheck");
-
-    console.info(`[HealthCheck] Server ${server.id}: ${isHealthy ? "HEALTHY" : "UNHEALTHY"} (circuit: ${server.circuitState})${errorName ? ` - ${errorName}` : ""}`);
-  }
-
-  /**
-   * Stop the health check interval and clear resources.
-   */
-  stopHealthCheck() {
-    if (this.healthCheckInterval) {
-      clearInterval(this.healthCheckInterval);
-      this.healthCheckInterval = null;
-    }
-    if (this.healthCheckTimeout) {
-      clearTimeout(this.healthCheckTimeout);
-      this.healthCheckTimeout = null;
-    }
-    console.log("[BackendRegistry] Health check stopped.");
-  }
 }
 
 export const backendRegistry = new BackendRegistry();

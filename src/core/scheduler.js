@@ -1,10 +1,11 @@
 import { backendRegistry } from "./backendRegistry.js";
+import { redisState } from "../state/redis.js";
 
 /**
  * Load balancing algorithm scheduler supporting:
  * - round-robin
  * - random
- * - least-connections (with deterministic tie-breaking)
+ * - shared random or round-robin selection for Vercel Functions
  */
 class Scheduler {
   constructor() {
@@ -38,18 +39,30 @@ class Scheduler {
     switch (normalizedAlgorithm) {
       case "random":
         return this.selectRandom(healthyServers);
-      case "least-connections":
-      case "least_connections":
-      case "leastconnections":
-        return this.selectLeastConnections(healthyServers);
       case "round-robin":
       case "round_robin":
       case "roundrobin":
         return this.selectRoundRobin(healthyServers);
       default:
-        console.warn(`[Scheduler] Unknown algorithm "${algorithm}". Falling back to round-robin.`);
-        return this.selectRoundRobin(healthyServers);
+        console.warn(`[Scheduler] Unsupported algorithm "${algorithm}". Falling back to random.`);
+        return this.selectRandom(healthyServers);
     }
+  }
+
+  async selectSharedServer(algorithm = "random") {
+    const healthyServers = await backendRegistry.getSharedHealthyServers();
+    if (healthyServers.length === 0) return null;
+
+    const normalizedAlgorithm = String(algorithm || "random").trim().toLowerCase();
+    if (["round-robin", "round_robin", "roundrobin"].includes(normalizedAlgorithm)) {
+      const index = await redisState.nextRoundRobinIndex("backends", healthyServers.length);
+      return healthyServers[index];
+    }
+
+    if (!["random", ""].includes(normalizedAlgorithm)) {
+      console.warn(`[Scheduler] Unsupported algorithm "${algorithm}". Falling back to random.`);
+    }
+    return this.selectRandom(healthyServers);
   }
 
   /**
@@ -79,32 +92,6 @@ class Scheduler {
     return healthyServers[randomIndex];
   }
 
-  /**
-   * Least Connections Algorithm:
-   * Selects backend with the lowest number of active connections.
-   * Tie-Breaking Rule:
-   * When multiple backends have identical lowest connection counts,
-   * breaks ties deterministically by choosing the backend with the lowest ID (or lower index).
-   */
-  selectLeastConnections(healthyServers) {
-    if (!healthyServers || healthyServers.length === 0) return null;
-
-    return healthyServers.reduce((minServer, currentServer) => {
-      if (currentServer.activeConnections < minServer.activeConnections) {
-        return currentServer;
-      }
-      if (currentServer.activeConnections === minServer.activeConnections) {
-        // Deterministic tie-breaking by ID (numeric or string)
-        const currentId = Number(currentServer.id);
-        const minId = Number(minServer.id);
-        if (!isNaN(currentId) && !isNaN(minId)) {
-          return currentId < minId ? currentServer : minServer;
-        }
-        return String(currentServer.id).localeCompare(String(minServer.id)) < 0 ? currentServer : minServer;
-      }
-      return minServer;
-    }, healthyServers[0]);
-  }
 }
 
 export const scheduler = new Scheduler();

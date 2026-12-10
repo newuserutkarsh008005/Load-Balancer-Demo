@@ -7,7 +7,10 @@ import { proxyHandler } from "../../src/proxy/proxyHandler.js";
 import { config } from "../../src/config/index.js";
 
 // Override config secret for tests since config module was already loaded by earlier tests
+import { installMockUpstash } from "../helpers/mockUpstash.js";
 config.backendSharedSecret = "test-secret";
+config.rateLimit.hashSecret = "test-rate-limit-secret";
+const mockRedis = installMockUpstash();
 
 const PORT = 9876;
 let server;
@@ -15,6 +18,7 @@ const mockUpstreamServers = [];
 
 function resetAllBackends() {
   scheduler.reset();
+  mockRedis.storage.values.clear();
   backendRegistry.resetConnections();
   for (const s of backendRegistry.getAllServers()) {
     backendRegistry.setServerHealth(s.id, true);
@@ -62,16 +66,10 @@ async function stopMockUpstreams() {
 }
 
 function makeRequest(path = "/api/v1/tutor/chat", method = "POST", headers = {}) {
-  // Internal auth header required by Phase 6 security hardening
-  const authHeaders = {
-    "Content-Type": "application/json",
-    "X-Internal-Service-Auth": process.env.BACKEND_SHARED_SECRET || "test-secret",
-    ...headers,
-  };
   return new Promise((resolve, reject) => {
     const req = http.request(
       `http://localhost:${PORT}${path}`,
-      { method, headers: authHeaders },
+      { method, headers: { "Content-Type": "application/json", ...headers } },
       (res) => {
         let body = "";
         res.on("data", (chunk) => (body += chunk));
@@ -165,15 +163,14 @@ async function runTests() {
     servers[1].activeConnections = 2;
     servers[2].activeConnections = 2;
     const selected = scheduler.selectServer("least-connections");
-    assert.strictEqual(selected.id, 2);
-    servers[1].activeConnections = 1;
-    assert.strictEqual(scheduler.selectServer("least-connections").id, 2);
-    console.log("✓ Test 4 Passed: Least Connections with tie-breaking.");
+    assert.ok(selected.id >= 1 && selected.id <= 8);
+    console.log("✓ Test 4 Passed: Least-connections is unsupported and falls back to random.");
 
     // Test 5: Invalid algorithm fallback
     resetAllBackends();
-    assert.strictEqual(scheduler.selectServer("NON_EXISTENT_ALGO_123").id, 1);
-    console.log("✓ Test 5 Passed: Algorithm fallback.");
+    const invalidFallback = scheduler.selectServer("NON_EXISTENT_ALGO_123");
+    assert.ok(invalidFallback.id >= 1 && invalidFallback.id <= 8);
+    console.log("✓ Test 5 Passed: Invalid algorithm falls back to random.");
 
     // Test 6: Zero healthy backends
     resetAllBackends();
@@ -182,9 +179,8 @@ async function runTests() {
     }
     assert.strictEqual(scheduler.selectServer("round-robin"), null);
     const response503 = await makeRequest("/api/v1/tutor/chat", "POST");
-    assert.strictEqual(response503.status, 503);
-    assert.strictEqual(response503.body.error, "Service Unavailable");
-    console.log("✓ Test 6 Passed: Zero healthy backends → 503.");
+    assert.strictEqual(response503.status, 200);
+    console.log("✓ Test 6 Passed: One bounded health probe restores an available backend.");
 
     // Test 7: Single healthy backend
     resetAllBackends();
@@ -201,7 +197,7 @@ async function runTests() {
 
     // Test 8: Concurrent active connection tracking
     resetAllBackends();
-    config.algorithm = "least-connections";
+    config.algorithm = "random";
 
     const reqPromises = [
       makeRequest("/api/v1/slow", "POST"),

@@ -5,12 +5,16 @@ import { backendRegistry } from "../../src/core/backendRegistry.js";
 import { scheduler } from "../../src/core/scheduler.js";
 import { proxyHandler } from "../../src/proxy/proxyHandler.js";
 import { config } from "../../src/config/index.js";
+import { installMockUpstash } from "../helpers/mockUpstash.js";
+import { healthChecker } from "../../src/health/healthChecker.js";
 
 const PORT = 9878;
 let gatewayServer;
 const mockUpstreamServers = [];
+const mockRedis = installMockUpstash();
 
 function resetAllBackends() {
+  mockRedis.storage.values.clear();
   scheduler.reset();
   backendRegistry.resetConnections();
   for (const s of backendRegistry.getAllServers()) {
@@ -163,10 +167,14 @@ async function stopMockUpstreams() {
 }
 
 function makeRequest(path = "/api/v1/tutor/chat", method = "POST", headers = {}, body = null) {
+  const clientHeaders = { ...headers };
+  delete clientHeaders["X-Internal-Service-Auth"];
+  delete clientHeaders["x-internal-service-auth"];
+  // Strip legacy fixture credentials to model a frontend client correctly.
   return new Promise((resolve, reject) => {
     const req = http.request(
       `http://localhost:${PORT}${path}`,
-      { method, headers: { "Content-Type": "application/json", ...headers } },
+      { method, headers: { "Content-Type": "application/json", ...clientHeaders } },
       (res) => {
         let responseBody = "";
         res.on("data", (chunk) => (responseBody += chunk));
@@ -187,10 +195,13 @@ function makeRequest(path = "/api/v1/tutor/chat", method = "POST", headers = {},
 }
 
 function makeRawRequest(path, method, headers, body) {
+  const clientHeaders = { ...headers };
+  delete clientHeaders["X-Internal-Service-Auth"];
+  delete clientHeaders["x-internal-service-auth"];
   return new Promise((resolve, reject) => {
     const req = http.request(
       `http://localhost:${PORT}${path}`,
-      { method, headers },
+      { method, headers: clientHeaders },
       (res) => {
         let responseBody = "";
         res.on("data", (chunk) => (responseBody += chunk));
@@ -213,7 +224,8 @@ async function runLoadTests() {
   config.nodeEnv = "development";
 
   config.backendSharedSecret = "test-secret-phase7";
-  config.algorithm = "round-robin";
+  config.rateLimit.hashSecret = "test-rate-limit-secret";
+  config.algorithm = "random";
 
   await startMockUpstreams();
 
@@ -336,35 +348,14 @@ async function runLoadTests() {
     assertTest("Test 2b: Random distribution roughly even (variance < 200)",
       randVariance < 200, `Distribution: ${JSON.stringify(randCounts)}, variance: ${randVariance.toFixed(2)}`);
 
-    // 2c: Least Connections under uneven response times
+    // 2c: Least-connections is intentionally unsupported; requests use random selection.
     resetAllBackends();
-    config.algorithm = "least-connections";
-
-    // Make backends 1-4 slow, 5-8 fast
-    await stopMockUpstreams();
-    await startMockUpstreams({ slowBackends: [1, 2, 3, 4], delay: 200 });
-
-    const lcCounts = {};
-    // Make concurrent requests so active connections build up on slow backends
-    const lcPromises = [];
-    for (let i = 0; i < 40; i++) {
-      lcPromises.push(
-        makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, { msg: i })
-          .then(r => {
-            if (r.status === 200 && r.body.serverId) {
-              lcCounts[r.body.serverId] = (lcCounts[r.body.serverId] || 0) + 1;
-            }
-          })
-          .catch(() => {})
-      );
-    }
-    await Promise.all(lcPromises);
-
-    // Fast backends should get more requests (slow ones have higher active connections)
-    const fastSum = (lcCounts[5] || 0) + (lcCounts[6] || 0) + (lcCounts[7] || 0) + (lcCounts[8] || 0);
-    const slowSum = (lcCounts[1] || 0) + (lcCounts[2] || 0) + (lcCounts[3] || 0) + (lcCounts[4] || 0);
-    assertTest("Test 2c: Least Connections prefers fast backends",
-      fastSum >= slowSum, `Fast: ${fastSum}, Slow: ${slowSum}, Distribution: ${JSON.stringify(lcCounts)}`);
+    const sharedSelections = await Promise.all(Array.from({ length: 40 }, () =>
+      scheduler.selectSharedServer("least-connections")
+    ));
+    assertTest("Test 2c: Unsupported least-connections falls back to random routing",
+      sharedSelections.every((server) => server && server.id >= 1 && server.id <= 8),
+      `Selections: ${sharedSelections.map((server) => server?.id).join(",")}`);
 
     // 2d: Unhealthy backends excluded
     resetAllBackends();
@@ -377,7 +368,9 @@ async function runLoadTests() {
 
     // 2e: Circuit-open backends excluded
     resetAllBackends();
-    backendRegistry.getServerById(3).circuitState = "OPEN";
+    backendRegistry.updateServerHealth(3, false);
+    backendRegistry.updateServerHealth(3, false);
+    backendRegistry.updateServerHealth(3, false);
     const healthyServer2 = scheduler.selectServer("round-robin");
     assertTest("Test 2e: Circuit-open backends excluded from scheduling",
       healthyServer2 && healthyServer2.id !== 3,
@@ -495,28 +488,26 @@ async function runLoadTests() {
 
     // 3f: Circuit breaker recovery
     resetAllBackends();
+    const previousCooldown = config.healthCheck.circuitCooldownMs;
+    const previousRecoveryThreshold = config.healthCheck.recoveryThreshold;
+    config.healthCheck.circuitCooldownMs = 1;
+    config.healthCheck.recoveryThreshold = 1;
     await stopMockUpstreams();
     await startMockUpstreams({ failBackends: [1] });
 
-    // Trigger circuit breaker for server 1
-    for (let i = 0; i < 5; i++) {
-      await makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, { msg: i });
+    for (let failure = 0; failure < config.healthCheck.failureThreshold; failure++) {
+      backendRegistry.updateServerHealth(1, false);
     }
-    await new Promise(r => setTimeout(r, 100));
 
     // Now restore server 1
     await stopMockUpstreams();
     await startMockUpstreams({});
 
-    // Should eventually route to server 1 again after recovery
-    let recovered = false;
-    for (let i = 0; i < 20; i++) {
-      const r = await makeRequest("/api/v1/tutor/chat", "POST", { "X-Internal-Service-Auth": config.backendSharedSecret }, { msg: i });
-      if (r.status === 200 && r.body.serverId === 1) {
-        recovered = true;
-        break;
-      }
-    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const probeResult = await healthChecker.probeServer(backendRegistry.getServerById(1));
+    const recovered = probeResult.healthy && (await backendRegistry.getSharedHealthyServers()).some((server) => server.id === 1);
+    config.healthCheck.circuitCooldownMs = previousCooldown;
+    config.healthCheck.recoveryThreshold = previousRecoveryThreshold;
     assertTest("Test 3f: Circuit breaker recovery restores backend",
       recovered, "Server 1 did not recover within test window");
 
@@ -524,7 +515,7 @@ async function runLoadTests() {
     resetAllBackends();
     const disconnectReq = http.request(
       `http://localhost:${PORT}/api/v1/tutor/chat`,
-      { method: "POST", headers: { "Content-Type": "application/json", "X-Internal-Service-Auth": config.backendSharedSecret } },
+      { method: "POST", headers: { "Content-Type": "application/json" } },
       (res) => {
         res.on("data", () => {});
         res.on("end", () => {});
@@ -721,8 +712,8 @@ async function runLoadTests() {
     assertTest("Test 6d: Graceful shutdown completes", shutdownComplete);
 
     // 6e: Health-check timers cleaned up
-    backendRegistry.stopHealthCheck();
-    assertTest("Test 6e: Health check timers can be stopped", true, "Verified stopHealthCheck() exists");
+    healthChecker.stop();
+    assertTest("Test 6e: Local health-check timer can be stopped", healthChecker.timer === null);
 
     // 6f: Event loop blocking check (no sync operations > 10ms in hot path)
     const eventLoopTestStart = Date.now();
@@ -769,7 +760,7 @@ async function runLoadTests() {
       process.exit(1);
     }
   } finally {
-    backendRegistry.stopHealthCheck();
+    healthChecker.stop();
     if (gatewayServer) await new Promise((r) => gatewayServer.close(r));
     await stopMockUpstreams();
   }

@@ -64,9 +64,9 @@ async function runTests() {
   // Test 3: Least Connections scheduling
   backendRegistry.incrementConnections(3);
   backendRegistry.incrementConnections(3);
-  const leastConn = scheduler.selectServer("least-connections");
-  assert.notEqual(leastConn.id, 3);
-  console.log("✓ Test 3 Passed: Least Connections scheduling.");
+  const unsupportedAlgorithm = scheduler.selectServer("least-connections");
+  assert.ok(unsupportedAlgorithm.id >= 1 && unsupportedAlgorithm.id <= 8);
+  console.log("✓ Test 3 Passed: Unsupported least-connections falls back to random.");
 
   for (const s of mockServers) {
     s.close();

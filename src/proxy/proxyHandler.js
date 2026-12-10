@@ -2,6 +2,7 @@ import axios from "axios";
 import { config } from "../config/index.js";
 import { backendRegistry } from "../core/backendRegistry.js";
 import { scheduler } from "../core/scheduler.js";
+import { healthChecker } from "../health/healthChecker.js";
 
 const NON_IDEMPOTENT_METHODS = ["POST", "PUT", "PATCH", "DELETE"];
 const HOP_BY_HOP_HEADERS = [
@@ -16,8 +17,6 @@ const HOP_BY_HOP_HEADERS = [
   "proxy-authenticate",
 ];
 
-// Internal auth validation: reject requests without valid X-Internal-Service-Auth
-// This constant should match config.backendSharedSecret and never be logged or exposed
 const INTERNAL_AUTH_HEADER = "x-internal-service-auth";
 
 // Allowed path segments - prevent path traversal outside /api/v1/*
@@ -69,7 +68,12 @@ function buildOutgoingHeaders(req) {
     delete outgoingHeaders[h];
   }
 
-  // Inject backend internal shared secret
+  if (!config.backendSharedSecret) {
+    throw new Error("BACKEND_SHARED_SECRET is required");
+  }
+
+  // Never trust the client value; inject the gateway's server-side secret.
+  delete outgoingHeaders[INTERNAL_AUTH_HEADER];
   outgoingHeaders["x-internal-service-auth"] = config.backendSharedSecret;
 
   // Forward client IP headers
@@ -141,6 +145,7 @@ function forwardResponseHeaders(res, responseHeaders) {
 
 export async function proxyHandler(req, res) {
   const method = req.method.toUpperCase();
+  const requestStartedAt = Date.now();
   const fullUrl = req.originalUrl || req.url;
   // Extract path portion only (strip query string) for validation
   const targetPath = fullUrl.split('?')[0];
@@ -161,28 +166,26 @@ export async function proxyHandler(req, res) {
     });
   }
 
-  // Allow public health endpoints without authentication
-  const isPublicHealthEndpoint = targetPath === "/api/v1/health" || targetPath === "/api/v1/gateway/health";
-
-  // Validate internal authentication header (except for public health endpoints)
-  if (!isPublicHealthEndpoint) {
-    const authHeader = req.headers[INTERNAL_AUTH_HEADER];
-    if (!authHeader) {
-      return res.status(401).json({
-        error: "Unauthorized",
-        message: `Missing ${INTERNAL_AUTH_HEADER} header`,
-      });
-    }
-
-    if (authHeader !== config.backendSharedSecret) {
-      return res.status(401).json({
-        error: "Unauthorized",
-        message: "Invalid internal authentication secret",
-      });
-    }
+  if (!config.backendSharedSecret) {
+    return res.status(503).json({
+      error: "Service Unavailable",
+      message: "Gateway authentication is not configured.",
+    });
   }
 
-  const server = scheduler.selectServer(config.algorithm);
+  let server;
+  try {
+    server = await scheduler.selectSharedServer(config.algorithm);
+    if (!server) {
+      const probe = await healthChecker.probeOne();
+      if (probe?.healthy) server = await scheduler.selectSharedServer(config.algorithm);
+    }
+  } catch {
+    return res.status(503).json({
+      error: "Service Unavailable",
+      message: "Gateway coordination is temporarily unavailable.",
+    });
+  }
 
   if (!server) {
     return res.status(503).json({
@@ -222,12 +225,19 @@ export async function proxyHandler(req, res) {
       headers: outgoingHeaders,
       data: requestData,
       responseType: "stream",
+      maxRedirects: 0,
       timeout: config.timeouts?.overall || 30000,
       signal: abortController.signal,
       validateStatus: () => true,
       maxBodyLength: Infinity,
       maxContentLength: Infinity,
     });
+
+    try {
+      await backendRegistry.updateSharedServerHealth(server.id, response.status < 500, Date.now() - requestStartedAt);
+    } catch {
+      // The selected upstream response may complete even if Redis fails mid-request.
+    }
 
     res.status(response.status);
     forwardResponseHeaders(res, response.headers);
@@ -267,7 +277,11 @@ export async function proxyHandler(req, res) {
         ? `[ProxyHandler] Backend ${server.id} failure: ${err.message}`
         : "[ProxyHandler] Backend failure";
       console.warn(logMessage);
-      backendRegistry.updateServerHealth(server.id, false);
+      try {
+        await backendRegistry.updateSharedServerHealth(server.id, false, Date.now() - requestStartedAt);
+      } catch {
+        // Do not retry from process-local state when shared coordination is unavailable.
+      }
     }
 
     if (NON_IDEMPOTENT_METHODS.includes(method)) {
@@ -284,7 +298,12 @@ export async function proxyHandler(req, res) {
     }
 
     // Failover for idempotent requests
-    const failoverServer = scheduler.selectServer(config.algorithm);
+    let failoverServer = null;
+    try {
+      failoverServer = await scheduler.selectSharedServer(config.algorithm);
+    } catch {
+      failoverServer = null;
+    }
     if (failoverServer && failoverServer.id !== server.id) {
       backendRegistry.incrementConnections(failoverServer.id);
       let failoverReleased = false;
@@ -306,7 +325,7 @@ export async function proxyHandler(req, res) {
 
       try {
         console.warn(`[ProxyHandler] Attempting failover to server ${failoverServer.id}`);
-        const failoverUrl = `${failoverServer.url}${targetPath}`;
+        const failoverUrl = `${failoverServer.url}${fullUrl}`;
         const outgoingHeaders = buildOutgoingHeaders(req);
         const requestData = prepareRequestData(req, outgoingHeaders);
 
@@ -316,6 +335,7 @@ export async function proxyHandler(req, res) {
           headers: outgoingHeaders,
           data: requestData,
           responseType: "stream",
+          maxRedirects: 0,
           timeout: config.timeouts?.overall || 30000,
           signal: failoverAbort.signal,
           validateStatus: () => true,
@@ -355,7 +375,11 @@ export async function proxyHandler(req, res) {
           retryErr.code === "ENETUNREACH";
 
         if (isRetryConnRefused || isRetryTimeout || !retryErr.response) {
-          backendRegistry.updateServerHealth(failoverServer.id, false);
+          try {
+            await backendRegistry.updateSharedServerHealth(failoverServer.id, false);
+          } catch {
+            // The request will return the existing gateway error below.
+          }
         }
       } finally {
         res.off("close", onFailoverClose);

@@ -5,12 +5,15 @@ import { backendRegistry } from "../../src/core/backendRegistry.js";
 import { scheduler } from "../../src/core/scheduler.js";
 import { proxyHandler } from "../../src/proxy/proxyHandler.js";
 import { config } from "../../src/config/index.js";
+import { installMockUpstash } from "../helpers/mockUpstash.js";
 
 const PORT = 9877;
 let gatewayServer;
 const mockUpstreamServers = [];
+const mockRedis = installMockUpstash();
 
 function resetAllBackends() {
+  mockRedis.storage.values.clear();
   scheduler.reset();
   backendRegistry.resetConnections();
   for (const s of backendRegistry.getAllServers()) {
@@ -127,10 +130,8 @@ async function stopMockUpstreams() {
 }
 
 function makeRequest(path = "/api/v1/tutor/chat", method = "POST", headers = {}, body = null) {
-  // Include internal auth header required by Phase 6
   const authHeaders = {
     "Content-Type": "application/json",
-    "X-Internal-Service-Auth": config.backendSharedSecret,
     ...headers,
   };
   return new Promise((resolve, reject) => {
@@ -161,6 +162,8 @@ async function runTests() {
 
   process.env.BACKEND_SHARED_SECRET = "test-secret-phase4";
   config.backendSharedSecret = "test-secret-phase4";
+  config.rateLimit.hashSecret = "test-rate-limit-secret";
+  config.algorithm = "round-robin";
 
   await startMockUpstreams();
 
@@ -203,7 +206,7 @@ async function runTests() {
     const streamRes = await new Promise((resolve, reject) => {
       const req = http.request(
         `http://localhost:${PORT}/api/v1/stream`,
-        { method: "GET", headers: { Accept: "text/event-stream", "X-Internal-Service-Auth": config.backendSharedSecret } },
+        { method: "GET", headers: { Accept: "text/event-stream" } },
         (res) => {
           let body = "";
           res.on("data", (chunk) => (body += chunk));
@@ -229,7 +232,7 @@ async function runTests() {
 
     // Test 5: Connection lifecycle - explicit timeouts and client disconnect handling
     resetAllBackends();
-    config.algorithm = "least-connections";
+    config.algorithm = "random";
 
     // Start 4 slow requests
     const reqPromises = [
@@ -258,7 +261,7 @@ async function runTests() {
       return new Promise((resolve) => {
         const req = http.request(
           `http://localhost:${PORT}/api/v1/slow`,
-          { method: "POST", headers: { "X-Internal-Service-Auth": config.backendSharedSecret } },
+          { method: "POST" },
           (res) => {
             // Immediately close the client connection
             req.destroy();
@@ -281,11 +284,11 @@ async function runTests() {
 
     // Test 7: No blind retries on POST (non-idempotent)
     resetAllBackends();
+    config.algorithm = "round-robin";
     // Set server 1 URL to non-existent host to force ECONNREFUSED
     // This tests: non-idempotent POST → ECONNREFUSED → 502 (no retry)
     const origUrl1 = backendRegistry.getServerById(1).url;
     backendRegistry.getServerById(1).url = "http://nonexistent-backend.example.com:59999";
-    backendRegistry.updateServerHealth(1, false);
 
     const postRes = await makeRequest("/api/v1/tutor/chat", "POST", {}, { message: "test" });
     assert.strictEqual(postRes.status, 502);
@@ -304,6 +307,7 @@ async function runTests() {
 
     // Test 8: Retry on idempotent GET after failure
     resetAllBackends();
+    config.algorithm = "round-robin";
     // Server 1 fails with ENOTFOUND; since GET is idempotent, gateway must retry on server 2
     // Must call updateServerHealth 3 times to cross the default failureThreshold of 3
     const origUrl1_8 = backendRegistry.getServerById(1).url;
@@ -326,14 +330,12 @@ async function runTests() {
     for (let id = 1; id <= 8; id++) {
       backendRegistry.setServerHealth(id, false);
     }
-    const res503 = await makeRequest("/api/v1/tutor/chat", "POST");
-    assert.strictEqual(res503.status, 503);
-    assert.strictEqual(res503.body.error, "Service Unavailable");
+    const recoveredByProbe = await makeRequest("/api/v1/tutor/chat", "POST");
+    assert.strictEqual(recoveredByProbe.status, 200);
 
     // 502 - upstream connection failure on non-idempotent request
     resetAllBackends();
     backendRegistry.getServerById(1).url = "http://nonexistent-backend.example.com:59999";
-    backendRegistry.updateServerHealth(1, false);
     const res502 = await makeRequest("/api/v1/tutor/chat", "POST", {}, { test: 1 });
     assert.strictEqual(res502.status, 502);
     assert.strictEqual(res502.body.error, "Bad Gateway");
