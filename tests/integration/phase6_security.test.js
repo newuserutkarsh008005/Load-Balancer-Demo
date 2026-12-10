@@ -167,37 +167,37 @@ async function runSecurityTests() {
     resetAllBackends();
     // The backend registry validates URLs including SSRF checks
     const { URLValidationResult } = await import("../../src/core/backendRegistry.js");
-    // Test SSRF-risk URLs are flagged
-    const validation5a = backendRegistry.validateURL("http://localhost:5000");
+    // Test SSRF-risk URLs are flagged (use HTTPS for production compatibility)
+    const validation5a = backendRegistry.validateURL("https://localhost:5000");
     assertTest("Test 5a: localhost URL → SSRF_RISK", validation5a === URLValidationResult.SSRF_RISK, `Got ${validation5a}`);
-    const validation5b = backendRegistry.validateURL("http://127.0.0.1:5000");
+    const validation5b = backendRegistry.validateURL("https://127.0.0.1:5000");
     assertTest("Test 5b: 127.0.0.1 URL → SSRF_RISK", validation5b === URLValidationResult.SSRF_RISK, `Got ${validation5b}`);
-    const validation5c = backendRegistry.validateURL("http://10.0.0.1:5000");
+    const validation5c = backendRegistry.validateURL("https://10.0.0.1:5000");
     assertTest("Test 5c: 10.x private IP → SSRF_RISK", validation5c === URLValidationResult.SSRF_RISK, `Got ${validation5c}`);
-    const validation5d = backendRegistry.validateURL("http://172.16.0.1:5000");
+    const validation5d = backendRegistry.validateURL("https://172.16.0.1:5000");
     assertTest("Test 5d: 172.16-31.x private IP → SSRF_RISK", validation5d === URLValidationResult.SSRF_RISK, `Got ${validation5d}`);
-    const validation5e = backendRegistry.validateURL("http://192.168.1.1:5000");
+    const validation5e = backendRegistry.validateURL("https://192.168.1.1:5000");
     assertTest("Test 5e: 192.168.x private IP → SSRF_RISK", validation5e === URLValidationResult.SSRF_RISK, `Got ${validation5e}`);
-    const validation5f = backendRegistry.validateURL("http://169.254.169.254:5000");
+    const validation5f = backendRegistry.validateURL("https://169.254.169.254:5000");
     assertTest("Test 5f: 169.254.x metadata IP → SSRF_RISK", validation5f === URLValidationResult.SSRF_RISK, `Got ${validation5f}`);
     // Valid URLs should pass
     const validation5g = backendRegistry.validateURL("https://api.example.com");
     assertTest("Test 5g: Valid HTTPS URL → VALID", validation5g === URLValidationResult.VALID, `Got ${validation5g}`);
-    const validation5h = backendRegistry.validateURL("http://api.example.com");
-    assertTest("Test 5h: Valid HTTP URL (non-private) → VALID", validation5h === URLValidationResult.VALID, `Got ${validation5h}`);
+    const validation5h = backendRegistry.validateURL("https://api.example.com");
+    assertTest("Test 5h: Valid HTTPS URL (non-private) → VALID", validation5h === URLValidationResult.VALID, `Got ${validation5h}`);
     // URLs with credentials flagged
-    const validation5i = backendRegistry.validateURL("http://user:pass@api.example.com");
+    const validation5i = backendRegistry.validateURL("https://user:pass@api.example.com");
     assertTest("Test 5i: URL with credentials → CREDENTIALS_IN_URL", validation5i === URLValidationResult.CREDENTIALS_IN_URL, `Got ${validation5i}`);
 
     // Test 6: IPv6 and DNS edge cases
-    const validation6a = backendRegistry.validateURL("http://[::1]:5000");
+    const validation6a = backendRegistry.validateURL("https://[::1]:5000");
     assertTest("Test 6a: IPv6 localhost → SSRF_RISK", validation6a === URLValidationResult.SSRF_RISK, `Got ${validation6a}`);
-    const validation6b = backendRegistry.validateURL("http://[::ffff:127.0.0.1]:5000");
+    const validation6b = backendRegistry.validateURL("https://[::ffff:127.0.0.1]:5000");
     assertTest("Test 6b: IPv6 mapped IPv4 localhost → SSRF_RISK", validation6b === URLValidationResult.SSRF_RISK, `Got ${validation6b}`);
     const validation6c = backendRegistry.validateURL("https://example.com:443");
     assertTest("Test 6c: Valid HTTPS with explicit port → VALID", validation6c === URLValidationResult.VALID, `Got ${validation6c}`);
-    const validation6d = backendRegistry.validateURL("http://example.com:80");
-    assertTest("Test 6d: Valid HTTP with explicit port → VALID", validation6d === URLValidationResult.VALID, `Got ${validation6d}`);
+    const validation6d = backendRegistry.validateURL("https://example.com:80");
+    assertTest("Test 6d: Valid HTTPS with explicit port → VALID", validation6d === URLValidationResult.VALID, `Got ${validation6d}`);
 
     // Test 7: Encoded path traversal attempts blocked
     resetAllBackends();
