@@ -1,0 +1,85 @@
+import express from "express";
+import cors from "cors";
+import { config } from "../config/index.js";
+import { backendRegistry } from "../core/backendRegistry.js";
+import { healthChecker } from "../health/healthChecker.js";
+import { proxyHandler } from "../proxy/proxyHandler.js";
+import { rateLimiter } from "../security/rateLimiter.js";
+
+const app = express();
+
+// Security headers (built-in security middleware without extra packages)
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  next();
+});
+app.use(cors());
+
+// Request parsing limits (JSON vs Multipart)
+app.use(express.json({ limit: config.limits.jsonBody }));
+app.use(express.urlencoded({ extended: true, limit: config.limits.multipartBody }));
+
+// Rate limiting middleware
+app.use(rateLimiter);
+
+// Gateway Health / Status endpoint
+app.get("/api/v1/gateway/health", (req, res) => {
+  const servers = backendRegistry.getAllServers();
+  const healthyCount = backendRegistry.getHealthyServers().length;
+
+  res.status(200).json({
+    status: "healthy",
+    gateway: "Load-Balancer-Demo Gateway",
+    algorithm: config.algorithm,
+    totalBackends: servers.length,
+    healthyBackends: healthyCount,
+    servers: servers.map((s) => ({
+      id: s.id,
+      url: s.url,
+      healthy: s.healthy,
+      state: s.state,
+      activeConnections: s.activeConnections,
+      responseTime: s.responseTime,
+    })),
+  });
+});
+
+// Preserve exact chatbot API contract: POST /api/v1/tutor/chat and all /api/v1/* routes using Express 5 wildcard syntax
+app.all("/api/v1/*path", proxyHandler);
+
+// Fallback for root / health
+app.get("/", (req, res) => {
+  res.status(200).json({
+    message: "Distributed Load Balancer Gateway for Vercel Chatbot Backends",
+    healthEndpoint: "/api/v1/gateway/health",
+  });
+});
+
+// Start proactive health checks
+healthChecker.start();
+
+const server = app.listen(config.port, () => {
+  console.log(`[LoadBalancer] Gateway running on port ${config.port} using algorithm: ${config.algorithm}`);
+});
+
+// Graceful shutdown
+function gracefulShutdown() {
+  console.log("[LoadBalancer] Shutdown signal received. Draining connections...");
+  healthChecker.stop();
+  server.close(() => {
+    console.log("[LoadBalancer] Gateway closed successfully.");
+    process.exit(0);
+  });
+
+  setTimeout(() => {
+    console.error("[LoadBalancer] Force closing remaining connections.");
+    process.exit(1);
+  }, 10000);
+}
+
+process.on("SIGINT", gracefulShutdown);
+process.on("SIGTERM", gracefulShutdown);
+
+export default app;
