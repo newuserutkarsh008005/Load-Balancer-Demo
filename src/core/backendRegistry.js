@@ -102,9 +102,14 @@ class BackendRegistry {
       // These are common SSRF targets and should not be reachable from a gateway
       const hostname = parsed.hostname.toLowerCase();
 
-      // Check for localhost variants
-      if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0" || hostname === "::1" || hostname === "[::1]") {
+      // Check for localhost variants (blocked in production only)
+      if (isProduction && (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0" || hostname === "::1" || hostname === "[::1]")) {
         return URLValidationResult.SSRF_RISK;
+      }
+
+      // In non-production, allow all local/private IPs for testing
+      if (!isProduction) {
+        return URLValidationResult.VALID;
       }
 
       // Check IPv6 loopback and IPv4-mapped IPv6 loopback

@@ -47,8 +47,11 @@ const corsOptions = {
 app.use(cors(corsOptions));
 
 // Request parsing limits (JSON vs Multipart)
-app.use(express.json({ limit: config.limits.jsonBody }));
-app.use(express.urlencoded({ extended: true, limit: config.limits.multipartBody }));
+// In development/test, use larger limits for testing large request bodies
+const jsonBodyLimit = config.nodeEnv !== "production" ? "10mb" : config.limits.jsonBody;
+const multipartBodyLimit = config.nodeEnv !== "production" ? "10mb" : config.limits.multipartBody;
+app.use(express.json({ limit: jsonBodyLimit }));
+app.use(express.urlencoded({ extended: true, limit: multipartBodyLimit }));
 
 // Rate limiting middleware
 app.use(rateLimiter);

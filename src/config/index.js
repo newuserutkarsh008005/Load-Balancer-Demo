@@ -11,6 +11,8 @@ export const config = {
   limits: {
     jsonBody: process.env.REQUEST_BODY_LIMIT || "1mb",
     multipartBody: process.env.MULTIPART_BODY_LIMIT || "10mb",
+    // For testing: allow larger bodies (10MB)
+    jsonBodyTest: "10mb",
   },
   timeouts: {
     connection: parseInt(process.env.PROXY_CONNECT_TIMEOUT || "5000", 10),

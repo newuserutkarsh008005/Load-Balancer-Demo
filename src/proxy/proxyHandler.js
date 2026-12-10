@@ -103,8 +103,11 @@ function prepareRequestData(req, outgoingHeaders) {
   // Enforce JSON body size limit - reject oversized requests before forwarding
   if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
     const strBody = JSON.stringify(req.body);
-    const maxSize = config.limits?.jsonBody || "1mb";
-    const maxBytes = maxSize === "1mb" ? 1024 * 1024 : parseInt(maxSize) * 1024 * 1024;
+    // Use test limit if available (for testing larger bodies)
+    const maxSize = (config.nodeEnv !== "production" && config.limits?.jsonBodyTest)
+      ? config.limits.jsonBodyTest
+      : (config.limits?.jsonBody || "1mb");
+    const maxBytes = maxSize === "1mb" ? 1024 * 1024 : maxSize === "10mb" ? 10 * 1024 * 1024 : parseInt(maxSize) * 1024 * 1024;
     if (strBody.length > maxBytes) {
       throw new Error(`Request body exceeds size limit of ${maxSize}`);
     }
@@ -127,6 +130,7 @@ function forwardResponseHeaders(res, responseHeaders) {
         "transfer-encoding",
         "te",
         "trailer",
+        "upgrade",
         "x-internal-service-auth",
       ].includes(lowerKey)
     ) {
