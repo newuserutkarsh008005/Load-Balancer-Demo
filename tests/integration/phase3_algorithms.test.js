@@ -6,6 +6,9 @@ import { backendRegistry } from "../..//src/core/backendRegistry.js";
 import { proxyHandler } from "../../src/proxy/proxyHandler.js";
 import { config } from "../../src/config/index.js";
 
+// Override config secret for tests since config module was already loaded by earlier tests
+config.backendSharedSecret = "test-secret";
+
 const PORT = 9876;
 let server;
 const mockUpstreamServers = [];
@@ -59,10 +62,16 @@ async function stopMockUpstreams() {
 }
 
 function makeRequest(path = "/api/v1/tutor/chat", method = "POST", headers = {}) {
+  // Internal auth header required by Phase 6 security hardening
+  const authHeaders = {
+    "Content-Type": "application/json",
+    "X-Internal-Service-Auth": process.env.BACKEND_SHARED_SECRET || "test-secret",
+    ...headers,
+  };
   return new Promise((resolve, reject) => {
     const req = http.request(
       `http://localhost:${PORT}${path}`,
-      { method, headers: { "Content-Type": "application/json", ...headers } },
+      { method, headers: authHeaders },
       (res) => {
         let body = "";
         res.on("data", (chunk) => (body += chunk));
@@ -84,6 +93,9 @@ function makeRequest(path = "/api/v1/tutor/chat", method = "POST", headers = {})
 
 async function runTests() {
   console.log("=== STARTING PHASE 3 LOAD-BALANCING ALGORITHM TESTS ===");
+
+  // Set shared secret for Phase 6 internal auth validation
+  process.env.BACKEND_SHARED_SECRET = "test-secret";
 
   await startMockUpstreams();
 

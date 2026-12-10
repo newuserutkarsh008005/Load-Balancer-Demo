@@ -16,9 +16,167 @@ const HOP_BY_HOP_HEADERS = [
   "proxy-authenticate",
 ];
 
+// Internal auth validation: reject requests without valid X-Internal-Service-Auth
+// This constant should match config.backendSharedSecret and never be logged or exposed
+const INTERNAL_AUTH_HEADER = "x-internal-service-auth";
+
+// Allowed path segments - prevent path traversal outside /api/v1/*
+// Rejects: .., %2e%2e, encoded traversal, and any path not starting cleanly under /api/v1/
+const ALLOWED_PATH_PATTERN = /^\/api\/v1\/[a-zA-Z0-9_-]+(\/[a-zA-Z0-9_-]+)*$/;
+
+/**
+ * Check for path traversal attempts in the raw URL path.
+ * Must be called with the original unnormalized URL from req.originalUrl or req.url
+ * before Express normalizes it.
+ */
+function hasPathTraversal(rawUrl) {
+  // Extract path portion (strip query string)
+  const path = rawUrl.split('?')[0];
+
+  // Check for directory traversal patterns
+  // - Plain .. segments
+  // - URL-encoded .. (%2e%2e, %2E%2E, etc.)
+  // - Double-encoded variants
+  // - Mixed encoding
+  const traversalPatterns = [
+    /\.\./,                          // plain ..
+    /%2e%2e/i,                       // URL-encoded ..
+    /%252e%252e/i,                   // double-encoded ..
+    /%2e%2f/i,                       // URL-encoded ../
+    /%2f%2e%2e/i,                    // URL-encoded /..
+    /\.\.%2f/i,                      // mixed
+    /%2e%2e%2f/i,                    // encoded ../
+  ];
+
+  for (const pattern of traversalPatterns) {
+    if (pattern.test(path)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Build sanitized outgoing headers for upstream request.
+ * Strips hop-by-hop headers, injects internal authentication secret,
+ * and appends standard client IP proxy metadata.
+ */
+function buildOutgoingHeaders(req) {
+  const outgoingHeaders = { ...req.headers };
+
+  for (const h of HOP_BY_HOP_HEADERS) {
+    delete outgoingHeaders[h];
+  }
+
+  // Inject backend internal shared secret
+  outgoingHeaders["x-internal-service-auth"] = config.backendSharedSecret;
+
+  // Forward client IP headers
+  const clientIp = req.ip || req.socket?.remoteAddress || "127.0.0.1";
+  if (req.headers["x-forwarded-for"]) {
+    outgoingHeaders["x-forwarded-for"] = `${req.headers["x-forwarded-for"]}, ${clientIp}`;
+  } else {
+    outgoingHeaders["x-forwarded-for"] = clientIp;
+  }
+  outgoingHeaders["x-real-ip"] = req.headers["x-real-ip"] || clientIp;
+
+  return outgoingHeaders;
+}
+
+/**
+ * Serialize request body if needed and synchronize Content-Length.
+ * Enforces request size limits from config.
+ */
+function prepareRequestData(req, outgoingHeaders) {
+  let requestData = req.body;
+
+  if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
+    requestData = JSON.stringify(req.body);
+    outgoingHeaders["content-length"] = Buffer.byteLength(requestData);
+  } else if (Buffer.isBuffer(req.body)) {
+    outgoingHeaders["content-length"] = req.body.length;
+  } else if (typeof req.body === "string") {
+    outgoingHeaders["content-length"] = Buffer.byteLength(req.body);
+  }
+
+  // Enforce JSON body size limit - reject oversized requests before forwarding
+  if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
+    const strBody = JSON.stringify(req.body);
+    const maxSize = config.limits?.jsonBody || "1mb";
+    const maxBytes = maxSize === "1mb" ? 1024 * 1024 : parseInt(maxSize) * 1024 * 1024;
+    if (strBody.length > maxBytes) {
+      throw new Error(`Request body exceeds size limit of ${maxSize}`);
+    }
+  }
+
+  return requestData;
+}
+
+/**
+ * Forward upstream response headers to client while stripping hop-by-hop
+ * and internal auth headers.
+ */
+function forwardResponseHeaders(res, responseHeaders) {
+  for (const [key, value] of Object.entries(responseHeaders)) {
+    const lowerKey = key.toLowerCase();
+    if (
+      ![
+        "connection",
+        "keep-alive",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "x-internal-service-auth",
+      ].includes(lowerKey)
+    ) {
+      res.setHeader(key, value);
+    }
+  }
+}
+
 export async function proxyHandler(req, res) {
   const method = req.method.toUpperCase();
-  const targetPath = req.originalUrl || req.url;
+  const fullUrl = req.originalUrl || req.url;
+  // Extract path portion only (strip query string) for validation
+  const targetPath = fullUrl.split('?')[0];
+
+  // Check for path traversal attempts in the raw URL (before Express normalization)
+  if (hasPathTraversal(fullUrl)) {
+    return res.status(400).json({
+      error: "Bad Request",
+      message: "Invalid request path: path traversal detected",
+    });
+  }
+
+  // Validate path against allowed pattern
+  if (!ALLOWED_PATH_PATTERN.test(targetPath)) {
+    return res.status(400).json({
+      error: "Bad Request",
+      message: "Invalid request path",
+    });
+  }
+
+  // Allow public health endpoints without authentication
+  const isPublicHealthEndpoint = targetPath === "/api/v1/health" || targetPath === "/api/v1/gateway/health";
+
+  // Validate internal authentication header (except for public health endpoints)
+  if (!isPublicHealthEndpoint) {
+    const authHeader = req.headers[INTERNAL_AUTH_HEADER];
+    if (!authHeader) {
+      return res.status(401).json({
+        error: "Unauthorized",
+        message: `Missing ${INTERNAL_AUTH_HEADER} header`,
+      });
+    }
+
+    if (authHeader !== config.backendSharedSecret) {
+      return res.status(401).json({
+        error: "Unauthorized",
+        message: "Invalid internal authentication secret",
+      });
+    }
+  }
 
   const server = scheduler.selectServer(config.algorithm);
 
@@ -30,147 +188,186 @@ export async function proxyHandler(req, res) {
   }
 
   backendRegistry.incrementConnections(server.id);
+  let serverReleased = false;
+  const releaseServerConnection = () => {
+    if (!serverReleased) {
+      serverReleased = true;
+      backendRegistry.decrementConnections(server.id);
+    }
+  };
+
+  const abortController = new AbortController();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+      releaseServerConnection();
+    }
+  };
+  res.on("close", onClientClose);
 
   try {
-    const upstreamUrl = `${server.url}${targetPath}`;
-    const outgoingHeaders = {
-      ...req.headers,
-      "X-Internal-Service-Auth": config.backendSharedSecret,
-    };
-    for (const h of HOP_BY_HOP_HEADERS) {
-      delete outgoingHeaders[h];
-    }
-
-    let requestData = req.body;
-    if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
-      requestData = JSON.stringify(req.body);
-      outgoingHeaders["content-length"] = Buffer.byteLength(requestData);
-    }
+    // Preserve full URL with query string for upstream forwarding
+    const fullUrl = req.originalUrl || req.url;
+    const upstreamUrl = `${server.url}${fullUrl}`;
+    const outgoingHeaders = buildOutgoingHeaders(req);
+    const requestData = prepareRequestData(req, outgoingHeaders);
 
     const response = await axios({
       method: req.method,
       url: upstreamUrl,
       headers: outgoingHeaders,
-      params: req.query,
       data: requestData,
       responseType: "stream",
-      timeout: 30000,
+      timeout: config.timeouts?.overall || 30000,
+      signal: abortController.signal,
       validateStatus: () => true,
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity,
     });
 
     res.status(response.status);
-    for (const [key, value] of Object.entries(response.headers)) {
-      if (!["connection", "keep-alive", "transfer-encoding", "te", "trailer"].includes(key.toLowerCase())) {
-        res.setHeader(key, value);
-      }
-    }
+    forwardResponseHeaders(res, response.headers);
 
-    // Pipe response and wait for client response to finish before decrementing
     response.data.pipe(res);
-    await new Promise((resolve) => {
-      let released = false;
-      const release = () => {
-        if (!released) {
-          released = true;
-          backendRegistry.decrementConnections(server.id);
-          resolve();
-        }
-      };
 
-      res.once("finish", release);
-      res.once("close", release);
+    await new Promise((resolve) => {
+      const finishHandler = () => {
+        releaseServerConnection();
+        resolve();
+      };
+      res.once("finish", finishHandler);
+      res.once("close", finishHandler);
       if (typeof response.data.once === "function") {
-        response.data.once("error", release);
+        response.data.once("error", finishHandler);
       }
     });
   } catch (err) {
-    backendRegistry.decrementConnections(server.id);
+    releaseServerConnection();
 
-    if (
+    if (abortController.signal.aborted) {
+      // Client disconnected prematurely, nothing further to send
+      return;
+    }
+
+    const isTimeout =
+      (err.code === "ECONNABORTED" && err.message?.includes("timeout")) ||
+      err.code === "ETIMEDOUT";
+    const isConnRefused =
       err.code === "ECONNREFUSED" ||
-      err.code === "ECONNABORTED" ||
-      err.code === "ETIMEDOUT" ||
-      !err.response
-    ) {
-      console.warn(`[ProxyHandler] Backend ${server.id} (${server.url}) connection failure: ${err.message}`);
+      err.code === "ENOTFOUND" ||
+      err.code === "ENETUNREACH";
+
+    if (isConnRefused || isTimeout || !err.response) {
+      // Do NOT log server URLs or auth secrets in production
+      const logMessage = process.env.NODE_ENV !== "production"
+        ? `[ProxyHandler] Backend ${server.id} failure: ${err.message}`
+        : "[ProxyHandler] Backend failure";
+      console.warn(logMessage);
       backendRegistry.updateServerHealth(server.id, false);
     }
 
     if (NON_IDEMPOTENT_METHODS.includes(method)) {
-      return res.status(502).json({
-        error: "Bad Gateway",
-        message: "Upstream backend error on non-idempotent request; request not retried.",
-        serverId: server.id,
-      });
+      if (!res.writableEnded) {
+        const statusCode = isTimeout ? 504 : 502;
+        const errorTitle = isTimeout ? "Gateway Timeout" : "Bad Gateway";
+        return res.status(statusCode).json({
+          error: errorTitle,
+          message: `Upstream backend error on non-idempotent request; request not retried. (${err.message})`,
+          serverId: server.id,
+        });
+      }
+      return;
     }
 
+    // Failover for idempotent requests
     const failoverServer = scheduler.selectServer(config.algorithm);
     if (failoverServer && failoverServer.id !== server.id) {
       backendRegistry.incrementConnections(failoverServer.id);
+      let failoverReleased = false;
+      const releaseFailover = () => {
+        if (!failoverReleased) {
+          failoverReleased = true;
+          backendRegistry.decrementConnections(failoverServer.id);
+        }
+      };
+
+      const failoverAbort = new AbortController();
+      const onFailoverClose = () => {
+        if (!res.writableEnded) {
+          failoverAbort.abort();
+          releaseFailover();
+        }
+      };
+      res.on("close", onFailoverClose);
 
       try {
+        console.warn(`[ProxyHandler] Attempting failover to server ${failoverServer.id}`);
         const failoverUrl = `${failoverServer.url}${targetPath}`;
-        const outgoingHeaders = {
-          ...req.headers,
-          "X-Internal-Service-Auth": config.backendSharedSecret,
-        };
-        for (const h of HOP_BY_HOP_HEADERS) {
-          delete outgoingHeaders[h];
-        }
-
-        let requestData = req.body;
-        if (req.body && typeof req.body === "object" && !Buffer.isBuffer(req.body)) {
-          requestData = JSON.stringify(req.body);
-          outgoingHeaders["content-length"] = Buffer.byteLength(requestData);
-        }
+        const outgoingHeaders = buildOutgoingHeaders(req);
+        const requestData = prepareRequestData(req, outgoingHeaders);
 
         const retryResponse = await axios({
           method: req.method,
           url: failoverUrl,
           headers: outgoingHeaders,
-          params: req.query,
           data: requestData,
           responseType: "stream",
-          timeout: 30000,
+          timeout: config.timeouts?.overall || 30000,
+          signal: failoverAbort.signal,
           validateStatus: () => true,
+          maxBodyLength: Infinity,
+          maxContentLength: Infinity,
         });
 
         res.status(retryResponse.status);
-        for (const [key, value] of Object.entries(retryResponse.headers)) {
-          if (!["connection", "keep-alive", "transfer-encoding", "te", "trailer"].includes(key.toLowerCase())) {
-            res.setHeader(key, value);
-          }
-        }
+        forwardResponseHeaders(res, retryResponse.headers);
 
-        // Pipe response and wait for client response to finish before decrementing
         retryResponse.data.pipe(res);
-        await new Promise((resolve) => {
-          let released = false;
-          const release = () => {
-            if (!released) {
-              released = true;
-              backendRegistry.decrementConnections(failoverServer.id);
-              resolve();
-            }
-          };
 
-          res.once("finish", release);
-          res.once("close", release);
+        await new Promise((resolve) => {
+          const finishHandler = () => {
+            releaseFailover();
+            resolve();
+          };
+          res.once("finish", finishHandler);
+          res.once("close", finishHandler);
           if (typeof retryResponse.data.once === "function") {
-            retryResponse.data.once("error", release);
+            retryResponse.data.once("error", finishHandler);
           }
         });
         return;
       } catch (retryErr) {
-        backendRegistry.decrementConnections(failoverServer.id);
-        console.warn(`[ProxyHandler] Failover server ${failoverServer.id} also failed: ${retryErr.message}`);
+        releaseFailover();
+        console.warn(
+          `[ProxyHandler] Failover server ${failoverServer.id} also failed: ${retryErr.message}`
+        );
+        const isRetryTimeout =
+          (retryErr.code === "ECONNABORTED" &&
+            retryErr.message?.includes("timeout")) ||
+          retryErr.code === "ETIMEDOUT";
+        const isRetryConnRefused =
+          retryErr.code === "ECONNREFUSED" ||
+          retryErr.code === "ENOTFOUND" ||
+          retryErr.code === "ENETUNREACH";
+
+        if (isRetryConnRefused || isRetryTimeout || !retryErr.response) {
+          backendRegistry.updateServerHealth(failoverServer.id, false);
+        }
+      } finally {
+        res.off("close", onFailoverClose);
       }
     }
 
-    return res.status(502).json({
-      error: "Bad Gateway",
-      message: "Failed to reach upstream backend server",
-      serverId: server.id,
-    });
+    if (!res.writableEnded) {
+      const statusCode = isTimeout ? 504 : 502;
+      const errorTitle = isTimeout ? "Gateway Timeout" : "Bad Gateway";
+      return res.status(statusCode).json({
+        error: errorTitle,
+        message: "Failed to reach upstream backend server",
+        serverId: server.id,
+      });
+    }
+  } finally {
+    res.off("close", onClientClose);
   }
 }

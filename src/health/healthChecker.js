@@ -46,6 +46,11 @@ class HealthChecker {
           backendRegistry.updateServerHealth(server.id, isHealthy, duration);
         } catch (err) {
           const duration = Date.now() - start;
+          // Do NOT log the shared secret; just note the health check failure
+          const logMessage = process.env.NODE_ENV !== "production"
+            ? `[HealthChecker] Server ${server.id} health check failure: ${err.message}`
+            : "[HealthChecker] Health check failure";
+          console.warn(logMessage);
           backendRegistry.updateServerHealth(server.id, false, duration);
         }
       })

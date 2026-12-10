@@ -12,6 +12,11 @@ export const config = {
     jsonBody: process.env.REQUEST_BODY_LIMIT || "1mb",
     multipartBody: process.env.MULTIPART_BODY_LIMIT || "10mb",
   },
+  timeouts: {
+    connection: parseInt(process.env.PROXY_CONNECT_TIMEOUT || "5000", 10),
+    response: parseInt(process.env.PROXY_RESPONSE_TIMEOUT || "30000", 10),
+    overall: parseInt(process.env.PROXY_OVERALL_TIMEOUT || "30000", 10),
+  },
   backendSharedSecret: process.env.BACKEND_SHARED_SECRET || "development-shared-secret-key-change-in-production",
   backends: [
     { id: 1, url: process.env.BACKEND_1_URL || "https://ai-chatbot-iitm-server-1.vercel.app" },
@@ -29,6 +34,7 @@ export const config = {
     path: process.env.HEALTH_CHECK_PATH || "/api/v1/health",
     failureThreshold: parseInt(process.env.FAILURE_THRESHOLD || "3", 10),
     recoveryThreshold: parseInt(process.env.RECOVERY_THRESHOLD || "2", 10),
+    maxConcurrentProbes: parseInt(process.env.HEALTH_CHECK_MAX_CONCURRENT || "4", 10),
   },
   algorithm: process.env.LOAD_BALANCING_ALGORITHM || "round-robin",
 };
