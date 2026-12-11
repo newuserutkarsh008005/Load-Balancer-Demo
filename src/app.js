@@ -33,10 +33,10 @@ export function createApp(app = express()) {
     },
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: [
-      "Content-Type",
-      "X-Custom-Header",
-      "Authorization",
-    ],
+  "Content-Type",
+  "Authorization",
+  "X-Ingestion-Key",
+],
     credentials: true,
     maxAge: 86400, // 24 hours
   };
